@@ -20,6 +20,7 @@ import {
   Layers,
   Wallet,
   Flame,
+  Zap,
   Timer,
   Play,
 } from 'lucide-react';
@@ -62,6 +63,7 @@ export function TotalPnlBar() {
     tpHits,
     slHits,
     maxConsecutive,
+    maxStreak,
     targetAmount,
     resetDurationMinutes,
     resetEndsAt,
@@ -81,7 +83,7 @@ export function TotalPnlBar() {
   const remainingMs = resetEndsAt !== null ? Math.max(0, resetEndsAt - now) : 0;
   const isResetCooldownActive = resetEndsAt !== null && remainingMs > 0;
   const currency = authState.currency || 'USD';
-  const hasData = totalPnl !== 0 || sessionCount > 0 || maxConsecutive > 0 || resetEndsAt !== null;
+  const hasData = totalPnl !== 0 || sessionCount > 0 || maxConsecutive > 0 || maxStreak > 0 || resetEndsAt !== null;
 
   const isPositive = totalPnl > 0;
   const isNegative = totalPnl < 0;
@@ -205,6 +207,40 @@ export function TotalPnlBar() {
                 </span>
                 <span className="text-[9px] font-bold uppercase text-muted-foreground leading-none">
                   LOSSES
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="h-8 w-px bg-white/10 shrink-0" aria-hidden="true" />
+
+          {/* Max Win Streak Across Sessions */}
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div
+              className={cn(
+                "w-8 h-8 md:w-9 md:h-9 rounded-lg border flex items-center justify-center shrink-0",
+                maxStreak > 0
+                  ? "bg-green-500/10 border-green-500/25 text-green-400"
+                  : "bg-white/5 border-white/10 text-muted-foreground"
+              )}
+            >
+              <Zap className="w-4 h-4" />
+            </div>
+            <div className="flex flex-col min-w-0">
+              <span className="text-[9px] font-black uppercase tracking-widest text-muted-foreground leading-none whitespace-nowrap">
+                Max Streak
+              </span>
+              <div className="flex items-baseline gap-1.5 mt-1">
+                <span
+                  className={cn(
+                    "text-base md:text-lg font-code font-black tabular-nums leading-none",
+                    maxStreak > 0 ? "text-green-400" : "text-foreground"
+                  )}
+                >
+                  {maxStreak}
+                </span>
+                <span className="text-[9px] font-bold uppercase text-muted-foreground leading-none">
+                  WINS
                 </span>
               </div>
             </div>

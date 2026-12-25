@@ -4,7 +4,7 @@
 import React, { createContext, useContext, useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import type { MarketSymbol, Tick, AuthState, TradeHistoryItem, StrategyType, StrategyParams, ExecutionSettings, BalanceOverride, RobotId, DerivContextType, SessionProtocolSettings, TotalPnlState, HistoricalAnalysisResult, SavedToken, DiscoveredPattern, PayoutChecklistEntry, PayoutChecklistSource, BacktestTickPack, BacktestSyncProgress } from '@/lib/deriv-types';
 import { getDigit, getMarketPrecision, settleSimulatedTrade, calculateSimulationProfit, TARGET_NET_YIELDS, calcPayoutRatioFromSettlement, formatContractLabel } from '@/lib/simulation-engine';
-import { DEFAULT_RATIO_RECOVERY_STATE, type RatioRecoveryState, calcAutoMartingaleLoss, calcMaxConsecutiveLosses, getAutoMartingaleNextStake, getContractYieldKey, getRatioRecoveryNextStake, stepRatioRecoveryState } from '@/lib/ratio-recovery';
+import { DEFAULT_RATIO_RECOVERY_STATE, type RatioRecoveryState, calcAutoMartingaleLoss, calcMaxConsecutiveLosses, calcMaxConsecutiveWins, getAutoMartingaleNextStake, getContractYieldKey, getRatioRecoveryNextStake, stepRatioRecoveryState } from '@/lib/ratio-recovery';
 import { analyzeMagicBox } from '@/lib/magic-box-engine';
 import { clearBacktestPackFromStore, getDerivVolatilityLimits, loadBacktestPackFromStore, saveBacktestPackToStore, scanPatternsFromPrices } from '@/lib/backtest-pack';
 import { executeDerivTrade, fetchDerivAccounts, requestDerivWsOtp } from '@/lib/deriv-client';
@@ -40,6 +40,7 @@ const DEFAULT_TOTAL_PNL_STATE: TotalPnlState = {
   tpHits: 0,
   slHits: 0,
   maxConsecutive: 0,
+  maxStreak: 0,
   targetAmount: '',
   resetDurationMinutes: '5',
   resetEndsAt: null,
@@ -197,6 +198,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
   const backtestReqSeqRef = useRef<number>(900000);
   const backtestAbortRef = useRef<{ aborted: boolean }>({ aborted: false });
   const backtestHistoryWsRef = useRef<WebSocket | null>(null);
+  const activeBacktestSocketsRef = useRef<Set<WebSocket>>(new Set());
   const backtestLiveStreamWsRef = useRef<WebSocket | null>(null);
   const backtestPackRef = useRef<BacktestTickPack | null>(null);
   const backtestAppendLiveRef = useRef<boolean>(false);
@@ -886,10 +888,15 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
 
       if (totalPnlStateRef.current.isEnabled) {
         const liveMaxConsec = calcMaxConsecutiveLosses(nextHistory);
-        if (liveMaxConsec > totalPnlStateRef.current.maxConsecutive) {
+        const liveMaxStreak = calcMaxConsecutiveWins(nextHistory);
+        if (
+          liveMaxConsec > totalPnlStateRef.current.maxConsecutive ||
+          liveMaxStreak > totalPnlStateRef.current.maxStreak
+        ) {
           const updatedPnl: TotalPnlState = {
             ...totalPnlStateRef.current,
-            maxConsecutive: liveMaxConsec,
+            maxConsecutive: Math.max(totalPnlStateRef.current.maxConsecutive, liveMaxConsec),
+            maxStreak: Math.max(totalPnlStateRef.current.maxStreak, liveMaxStreak),
           };
           totalPnlStateRef.current = updatedPnl;
           setTotalPnlState(updatedPnl);
@@ -1022,6 +1029,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       tpHits: 0,
       slHits: 0,
       maxConsecutive: 0,
+      maxStreak: 0,
       resetEndsAt: null,
       resumeMonitoring: false,
       resumeMonitoringDex: false,
@@ -1271,14 +1279,17 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     }));
 
     const sessionMaxConsecutive = calcMaxConsecutiveLosses(settledHistory);
+    const sessionMaxStreak = calcMaxConsecutiveWins(settledHistory);
     if (
       totalPnlStateRef.current.isEnabled &&
       pendingTrades.some(t => !t.is_virtual_trade) &&
-      sessionMaxConsecutive > totalPnlStateRef.current.maxConsecutive
+      (sessionMaxConsecutive > totalPnlStateRef.current.maxConsecutive ||
+        sessionMaxStreak > totalPnlStateRef.current.maxStreak)
     ) {
       const updatedMaxPnl: TotalPnlState = {
         ...totalPnlStateRef.current,
-        maxConsecutive: sessionMaxConsecutive,
+        maxConsecutive: Math.max(totalPnlStateRef.current.maxConsecutive, sessionMaxConsecutive),
+        maxStreak: Math.max(totalPnlStateRef.current.maxStreak, sessionMaxStreak),
       };
       totalPnlStateRef.current = updatedMaxPnl;
       setTotalPnlState(updatedMaxPnl);
@@ -1495,6 +1506,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
           tpHits: prevPnlSnapshot.tpHits + (hitSl ? 0 : 1),
           slHits: prevPnlSnapshot.slHits + (hitSl ? 1 : 0),
           maxConsecutive: Math.max(prevPnlSnapshot.maxConsecutive, sessionMaxConsecutive),
+          maxStreak: Math.max(prevPnlSnapshot.maxStreak, sessionMaxStreak),
           resetEndsAt,
           resumeMonitoring: keepMonitoring,
           resumeMonitoringDex: keepMonitoringDex,
@@ -1607,6 +1619,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
           tpHits: prevPnl.tpHits + (hitTp ? 1 : 0),
           slHits: prevPnl.slHits + (hitSl ? 1 : 0),
           maxConsecutive: Math.max(prevPnl.maxConsecutive, sessionMaxConsecutive),
+          maxStreak: Math.max(prevPnl.maxStreak, sessionMaxStreak),
           resetEndsAt: null,
           resumeMonitoring: false,
           resumeMonitoringDex: false,
@@ -2649,6 +2662,168 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     })();
   }, []);
 
+  const createIsolatedHistorySocket = useCallback((abortToken: { aborted: boolean }) => {
+    const endpoints = [
+      'wss://ws.derivws.com/websockets/v3?app_id=74546',
+      'wss://ws.binaryws.com/websockets/v3?app_id=74546',
+    ];
+
+    type PendingEntry = {
+      resolve: (data: any) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    };
+
+    const tryConnect = (url: string) =>
+      new Promise<{
+        socket: WebSocket;
+        sendHistory: (payload: { symbol: string; end: number | 'latest'; count: number; start?: number }) => Promise<any>;
+        close: () => void;
+      }>((resolve, reject) => {
+        if (abortToken.aborted) {
+          reject(new Error('Aborted'));
+          return;
+        }
+        let settled = false;
+        let localSeq = 1;
+        const localPending = new Map<number, PendingEntry>();
+        const sock = new WebSocket(url);
+
+        const cleanupPending = (reason: string) => {
+          localPending.forEach((p, id) => {
+            clearTimeout(p.timer);
+            p.reject(Object.assign(new Error(reason), { code: 'RequestTimeout' }));
+            localPending.delete(id);
+          });
+        };
+
+        const openTimeout = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            activeBacktestSocketsRef.current.delete(sock);
+            try { sock.close(); } catch {}
+            reject(new Error(`Timeout connecting to ${url}`));
+          }
+        }, 7000);
+
+        sock.onopen = () => {
+          if (settled) return;
+          if (abortToken.aborted) {
+            settled = true;
+            clearTimeout(openTimeout);
+            try { sock.close(); } catch {}
+            reject(new Error('Aborted'));
+            return;
+          }
+          settled = true;
+          clearTimeout(openTimeout);
+          activeBacktestSocketsRef.current.add(sock);
+
+          const sendHistory = (payload: { symbol: string; end: number | 'latest'; count: number; start?: number }) =>
+            new Promise<any>((res, rej) => {
+              if (abortToken.aborted) {
+                rej(new Error('Backtest sync cancelled by user'));
+                return;
+              }
+              if (sock.readyState !== WebSocket.OPEN) {
+                rej(Object.assign(new Error('Historical WebSocket is not open.'), { code: 'RequestTimeout' }));
+                return;
+              }
+              localSeq += 1;
+              const reqId = localSeq;
+              const timer = setTimeout(() => {
+                if (localPending.has(reqId)) {
+                  localPending.delete(reqId);
+                  rej(Object.assign(new Error('Deriv historical batch request timed out'), { code: 'RequestTimeout' }));
+                }
+              }, 15000);
+              localPending.set(reqId, { resolve: res, reject: rej, timer });
+              try {
+                const reqBody: Record<string, any> = {
+                  ticks_history: payload.symbol,
+                  end: payload.end,
+                  count: payload.count,
+                  style: 'ticks',
+                  adjust_start_time: 1,
+                  req_id: reqId,
+                };
+                if (typeof payload.start === 'number' && Number.isFinite(payload.start) && payload.start >= 1) {
+                  reqBody.start = Math.floor(payload.start);
+                }
+                sock.send(JSON.stringify(reqBody));
+              } catch (sendErr: any) {
+                clearTimeout(timer);
+                localPending.delete(reqId);
+                rej(new Error(sendErr?.message || 'Failed to send WebSocket request'));
+              }
+            });
+
+          const close = () => {
+            cleanupPending('Historical WebSocket closed');
+            activeBacktestSocketsRef.current.delete(sock);
+            try { sock.close(); } catch {}
+          };
+
+          resolve({ socket: sock, sendHistory, close });
+        };
+
+        sock.onmessage = (msg) => {
+          let data: any;
+          try {
+            data = JSON.parse(msg.data);
+          } catch {
+            return;
+          }
+          const incomingReqId = typeof data.req_id === 'number'
+            ? data.req_id
+            : Number(data.echo_req?.req_id);
+          if (Number.isFinite(incomingReqId) && localPending.has(incomingReqId)) {
+            const pending = localPending.get(incomingReqId)!;
+            localPending.delete(incomingReqId);
+            clearTimeout(pending.timer);
+            if (data.error) {
+              const err: any = new Error(data.error?.message || 'Historical fetch failed');
+              err.code = data.error?.code;
+              pending.reject(err);
+            } else {
+              pending.resolve(data);
+            }
+          }
+        };
+
+        sock.onerror = () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(openTimeout);
+            activeBacktestSocketsRef.current.delete(sock);
+            reject(new Error(`Failed to connect to ${url}`));
+          }
+        };
+
+        sock.onclose = () => {
+          activeBacktestSocketsRef.current.delete(sock);
+          if (!settled) {
+            settled = true;
+            clearTimeout(openTimeout);
+            reject(new Error(`Closed before open: ${url}`));
+          }
+          cleanupPending('Historical WebSocket closed');
+        };
+      });
+
+    return (async () => {
+      for (const url of endpoints) {
+        if (abortToken.aborted) return null;
+        try {
+          return await tryConnect(url);
+        } catch (err) {
+          console.warn('Deriv v3 historical endpoint unavailable:', url, err);
+        }
+      }
+      return null;
+    })();
+  }, []);
+
   const cancelBacktestSync = useCallback(() => {
     backtestAbortRef.current.aborted = true;
     pendingBacktestRequestsRef.current.forEach((pending) => {
@@ -2656,6 +2831,10 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       pending.reject(new Error('Backtest sync cancelled by user'));
     });
     pendingBacktestRequestsRef.current.clear();
+    activeBacktestSocketsRef.current.forEach((sock) => {
+      try { sock.close(); } catch {}
+    });
+    activeBacktestSocketsRef.current.clear();
     if (backtestHistoryWsRef.current) {
       try { backtestHistoryWsRef.current.close(); } catch {}
       backtestHistoryWsRef.current = null;
@@ -2698,6 +2877,144 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
+  const parseAndCleanHistoryBatch = (
+    batchData: any,
+    minAllowedEp: number,
+    maxAllowedEp: number
+  ): {
+    epochs: number[];
+    quotes: number[];
+    earliestBatchEpoch: number;
+    latestBatchEpoch: number;
+    rawCount: number;
+  } => {
+    const prices: number[] = Array.isArray(batchData?.history?.prices) ? batchData.history.prices : [];
+    const times: number[] = Array.isArray(batchData?.history?.times) ? batchData.history.times : [];
+    if (prices.length === 0 || times.length === 0) {
+      return {
+        epochs: [],
+        quotes: [],
+        earliestBatchEpoch: Infinity,
+        latestBatchEpoch: -Infinity,
+        rawCount: 0,
+      };
+    }
+
+    let earliestBatchEpoch = Infinity;
+    let latestBatchEpoch = -Infinity;
+    const batchEpochs: number[] = [];
+    const batchQuotes: number[] = [];
+    let lastKeptEp = -1;
+    let isSortedAsc = true;
+
+    for (let i = 0; i < prices.length; i++) {
+      const rawEp = Number(times[i]);
+      const ep = rawEp > 1e12 ? Math.floor(rawEp / 1000) : Math.floor(rawEp);
+      const q = Number(prices[i]);
+      if (!Number.isFinite(ep) || ep <= 0) continue;
+      if (ep < earliestBatchEpoch) earliestBatchEpoch = ep;
+      if (ep > latestBatchEpoch) latestBatchEpoch = ep;
+
+      if (Number.isFinite(q) && ep >= minAllowedEp && ep <= maxAllowedEp) {
+        if (ep === lastKeptEp) {
+          batchQuotes[batchQuotes.length - 1] = q;
+        } else {
+          if (lastKeptEp !== -1 && ep < lastKeptEp) {
+            isSortedAsc = false;
+          }
+          batchEpochs.push(ep);
+          batchQuotes.push(q);
+          lastKeptEp = ep;
+        }
+      }
+    }
+
+    if (!isSortedAsc && batchEpochs.length > 1) {
+      const order = batchEpochs.map((_, idx) => idx).sort((a, b) => batchEpochs[a] - batchEpochs[b]);
+      const sortedE: number[] = [];
+      const sortedQ: number[] = [];
+      let prevEp = -1;
+      for (let k = 0; k < order.length; k++) {
+        const idx = order[k];
+        const ep = batchEpochs[idx];
+        if (ep === prevEp) {
+          sortedQ[sortedQ.length - 1] = batchQuotes[idx];
+        } else {
+          sortedE.push(ep);
+          sortedQ.push(batchQuotes[idx]);
+          prevEp = ep;
+        }
+      }
+      return {
+        epochs: sortedE,
+        quotes: sortedQ,
+        earliestBatchEpoch,
+        latestBatchEpoch,
+        rawCount: prices.length,
+      };
+    }
+
+    return {
+      epochs: batchEpochs,
+      quotes: batchQuotes,
+      earliestBatchEpoch,
+      latestBatchEpoch,
+      rawCount: prices.length,
+    };
+  };
+
+  const mergeSliceChunksDedup = (
+    slicesOldToNew: Array<Array<{ epochs: number[]; quotes: number[] }>>
+  ): { epochs: number[]; quotes: number[] } => {
+    const outEpochs: number[] = [];
+    const outQuotes: number[] = [];
+    let lastEp = -1;
+    let outOfOrder = false;
+
+    for (let s = 0; s < slicesOldToNew.length; s++) {
+      const chunks = slicesOldToNew[s];
+      for (let c = chunks.length - 1; c >= 0; c--) {
+        const chunk = chunks[c];
+        for (let i = 0; i < chunk.epochs.length; i++) {
+          const ep = chunk.epochs[i];
+          const q = chunk.quotes[i];
+          if (ep === lastEp) {
+            outQuotes[outQuotes.length - 1] = q;
+          } else {
+            if (lastEp !== -1 && ep < lastEp) {
+              outOfOrder = true;
+            }
+            outEpochs.push(ep);
+            outQuotes.push(q);
+            lastEp = ep;
+          }
+        }
+        chunks[c] = { epochs: [], quotes: [] };
+      }
+    }
+
+    if (outOfOrder && outEpochs.length > 1) {
+      const order = outEpochs.map((_, idx) => idx).sort((a, b) => outEpochs[a] - outEpochs[b]);
+      const sortedE: number[] = [];
+      const sortedQ: number[] = [];
+      let prevEp = -1;
+      for (let k = 0; k < order.length; k++) {
+        const idx = order[k];
+        const ep = outEpochs[idx];
+        if (ep === prevEp) {
+          sortedQ[sortedQ.length - 1] = outQuotes[idx];
+        } else {
+          sortedE.push(ep);
+          sortedQ.push(outQuotes[idx]);
+          prevEp = ep;
+        }
+      }
+      return { epochs: sortedE, quotes: sortedQ };
+    }
+
+    return { epochs: outEpochs, quotes: outQuotes };
+  };
+
   const syncBacktestPack = useCallback(async (days: number, symbolOverride?: string): Promise<BacktestTickPack | null> => {
     const targetSymbol = symbolOverride || selectedSymbolRef.current;
     const marketMeta = markets.find((m) => m.symbol === targetSymbol);
@@ -2706,6 +3023,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
 
     backtestAbortRef.current = { aborted: false };
     const abortToken = backtestAbortRef.current;
+    const syncStartedAt = performance.now();
 
     const targetWindowSeconds = Math.round(clampedDays * 86400);
     const estimatedTotalTicks = Math.round(clampedDays * limitInfo.ticksPerDay);
@@ -2724,24 +3042,23 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       error: null,
     });
 
-    // Prefer Deriv's dedicated v3 market-data archive WebSocket (5,000 ticks/batch, multi-day depth);
-    // fall back to active session socket only if v3 public endpoints are unreachable.
-    let historySocket: WebSocket | null = await openDedicatedHistorySocket(abortToken);
-    let usingDedicatedSocket = Boolean(historySocket);
+    type IsoWorker = {
+      socket: WebSocket;
+      sendHistory: (payload: { symbol: string; end: number | 'latest'; count: number; start?: number }) => Promise<any>;
+      close: () => void;
+    };
+
+    const workersToClose: IsoWorker[] = [];
+    const anchorWorker = await createIsolatedHistorySocket(abortToken);
+    if (anchorWorker) workersToClose.push(anchorWorker);
 
     if (abortToken.aborted) {
-      if (historySocket) {
-        try { historySocket.close(); } catch {}
-      }
+      workersToClose.forEach((w) => w.close());
       return null;
     }
 
-    if (!historySocket && ws.current && ws.current.readyState === WebSocket.OPEN) {
-      historySocket = ws.current;
-      usingDedicatedSocket = false;
-    }
-
-    if (!historySocket || historySocket.readyState !== WebSocket.OPEN) {
+    const useFallbackPrimary = !anchorWorker && Boolean(ws.current && ws.current.readyState === WebSocket.OPEN);
+    if (!anchorWorker && !useFallbackPrimary) {
       setBacktestSyncProgress((prev) => ({
         ...prev,
         isSyncing: false,
@@ -2756,270 +3073,292 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       return null;
     }
 
-    // Store backwards-paginated batches as compact ascending chunks instead of a giant Map + tuple sort
-    // so multi-week / 1–2 month packs (1M–5M ticks) stay fast and memory-safe in the browser.
-    const chunks: Array<{ epochs: number[]; quotes: number[] }> = [];
-    let collectedCount = 0;
-    let lowestAcceptedEpoch = Infinity;
-    let archiveLimitReached = false;
-    let currentEnd: number | 'latest' = 'latest';
-    let serverLatestEpoch: number | null = null;
-    let targetStartEpoch: number | null = null;
-    let batchesCompleted = 0;
-    let requestedCount = limitInfo.maxTicksPerRequest;
-    let effectivePageSize = limitInfo.maxTicksPerRequest;
-    let stalledBatches = 0;
-    let prevEarliestEpoch: number | null = null;
-    const maxSafetyBatches = Math.max(700, Math.ceil(estimatedTotalTicks / 500) + 100);
+    const sendWithFallback = async (
+      worker: IsoWorker | null,
+      payload: { symbol: string; end: number | 'latest'; count: number; start?: number }
+    ) => {
+      if (worker) return worker.sendHistory(payload);
+      if (ws.current && ws.current.readyState === WebSocket.OPEN) {
+        return sendBacktestHistoryOnSocket(ws.current, payload);
+      }
+      throw Object.assign(new Error('Deriv historical WebSocket disconnected'), { code: 'RequestTimeout' });
+    };
 
     try {
-      while (!abortToken.aborted && batchesCompleted < maxSafetyBatches) {
-        let batchData: any = null;
-        let lastErr: any = null;
-
-        for (let attempt = 0; attempt < 6; attempt++) {
-          if (abortToken.aborted) break;
-
-          if (!historySocket || historySocket.readyState !== WebSocket.OPEN) {
-            if (usingDedicatedSocket) {
-              historySocket = await openDedicatedHistorySocket(abortToken);
-              usingDedicatedSocket = Boolean(historySocket);
-            }
-            if ((!historySocket || historySocket.readyState !== WebSocket.OPEN) && ws.current?.readyState === WebSocket.OPEN) {
-              historySocket = ws.current;
-              usingDedicatedSocket = false;
-            }
-            if (!historySocket || historySocket.readyState !== WebSocket.OPEN) {
-              lastErr = new Error('Deriv historical WebSocket disconnected during sync');
-              await new Promise((r) => setTimeout(r, 900));
-              continue;
-            }
-          }
-
-          try {
-            // Omit `start` ONLY on batch 1 (end: 'latest') to discover Deriv's exact serverLatestEpoch;
-            // once known, pass `start: Math.max(1, targetStartEpoch - 60)` so Deriv does NOT default
-            // `start` to 1 day ago (which would otherwise cut off multi-day/month fetches at 24h).
-            const reqStart = targetStartEpoch !== null ? Math.max(1, targetStartEpoch - 60) : undefined;
-            batchData = await sendBacktestHistoryOnSocket(historySocket, {
-              symbol: targetSymbol,
-              end: currentEnd,
-              count: requestedCount,
-              start: reqStart,
-            });
-            lastErr = null;
-            break;
-          } catch (err: any) {
-            lastErr = err;
-            const errCode = String(err?.code || '');
-            const errMsg = String(err?.message || '').toLowerCase();
-            if (
-              errCode === 'InputValidationFailed' ||
-              errCode === 'WrongResponse' ||
-              errMsg.includes('count') ||
-              errMsg.includes('limit')
-            ) {
-              if (requestedCount > 2000) requestedCount = 2000;
-              else if (requestedCount > 1000) requestedCount = 1000;
-              else break;
-              await new Promise((r) => setTimeout(r, 250));
-            } else if (errCode === 'RateLimit' || errCode === 'RequestTimeout') {
-              if (errCode === 'RequestTimeout' && requestedCount > 2000) {
-                requestedCount = 2000;
-              }
-              await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));
-            } else {
-              break;
-            }
-          }
-        }
-
+      // 1. Fetch 1 anchor batch (end: 'latest') to discover Deriv's exact serverLatestEpoch
+      let anchorBatch: any = null;
+      let anchorReqCount = limitInfo.maxTicksPerRequest;
+      let anchorErr: any = null;
+      for (let attempt = 0; attempt < 5; attempt++) {
         if (abortToken.aborted) return null;
-        if (lastErr) throw lastErr;
-
-        const prices: number[] = Array.isArray(batchData?.history?.prices) ? batchData.history.prices : [];
-        const times: number[] = Array.isArray(batchData?.history?.times) ? batchData.history.times : [];
-
-        if (prices.length === 0 || times.length === 0) {
-          archiveLimitReached = true;
+        try {
+          anchorBatch = await sendWithFallback(anchorWorker, {
+            symbol: targetSymbol,
+            end: 'latest',
+            count: anchorReqCount,
+          });
+          anchorErr = null;
           break;
-        }
-
-        let earliestBatchEpoch = Infinity;
-        let latestBatchEpoch = -Infinity;
-        for (let i = 0; i < times.length; i++) {
-          const rawEp = Number(times[i]);
-          const ep = rawEp > 1e12 ? Math.floor(rawEp / 1000) : Math.floor(rawEp);
-          if (Number.isFinite(ep) && ep > 0) {
-            if (ep < earliestBatchEpoch) earliestBatchEpoch = ep;
-            if (ep > latestBatchEpoch) latestBatchEpoch = ep;
+        } catch (err: any) {
+          anchorErr = err;
+          const code = String(err?.code || '');
+          const msg = String(err?.message || '').toLowerCase();
+          if (code === 'InputValidationFailed' || code === 'WrongResponse' || msg.includes('count') || msg.includes('limit')) {
+            if (anchorReqCount > 2000) anchorReqCount = 2000;
+            else if (anchorReqCount > 1000) anchorReqCount = 1000;
+            else break;
+            await new Promise((r) => setTimeout(r, 150));
+          } else if (code === 'RateLimit' || code === 'RequestTimeout') {
+            await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+          } else {
+            break;
           }
         }
+      }
+      if (abortToken.aborted) return null;
+      if (anchorErr) throw anchorErr;
 
-        if (!Number.isFinite(earliestBatchEpoch) || !Number.isFinite(latestBatchEpoch)) {
-          archiveLimitReached = true;
-          break;
+      const rawAnchor = parseAndCleanHistoryBatch(anchorBatch, 0, Infinity);
+      if (rawAnchor.epochs.length === 0 || !Number.isFinite(rawAnchor.latestBatchEpoch)) {
+        throw new Error('Deriv returned no historical ticks for the selected window.');
+      }
+
+      const serverLatestEpoch = rawAnchor.latestBatchEpoch;
+      const targetStartEpoch = serverLatestEpoch - targetWindowSeconds;
+      const effectivePageSize = Math.max(250, Math.min(anchorReqCount, rawAnchor.rawCount || anchorReqCount));
+
+      // Keep only anchor ticks within [targetStartEpoch, serverLatestEpoch]
+      const anchorEpochs: number[] = [];
+      const anchorQuotes: number[] = [];
+      for (let i = 0; i < rawAnchor.epochs.length; i++) {
+        const ep = rawAnchor.epochs[i];
+        if (ep >= targetStartEpoch && ep <= serverLatestEpoch) {
+          anchorEpochs.push(ep);
+          anchorQuotes.push(rawAnchor.quotes[i]);
         }
+      }
+      const anchorChunks = anchorEpochs.length > 0 ? [{ epochs: anchorEpochs, quotes: anchorQuotes }] : [];
 
-        // Anchor the N-day window strictly from Deriv's true latest tick epoch
-        if (serverLatestEpoch === null) {
-          serverLatestEpoch = latestBatchEpoch;
-          targetStartEpoch = serverLatestEpoch - targetWindowSeconds;
-          if (prices.length > 0 && prices.length < effectivePageSize) {
-            effectivePageSize = Math.max(250, prices.length);
-          }
-        }
+      let totalCollected = anchorEpochs.length;
+      let batchesCompleted = 1;
+      let archiveLimitReached = false;
+      let lowestCoveredEpoch = anchorEpochs.length > 0 ? anchorEpochs[0] : rawAnchor.earliestBatchEpoch;
+      let lastUiUpdateAt = 0;
 
-        // Filter & deduplicate strictly older epochs inside this batch (Deriv returns ascending order)
-        const minAllowedEp = targetStartEpoch ?? 0;
-        const maxAllowedEp = Math.min(serverLatestEpoch ?? Infinity, lowestAcceptedEpoch - 1);
-        const batchEpochs: number[] = [];
-        const batchQuotes: number[] = [];
-        let lastKeptEp = -1;
-        let isSortedAsc = true;
-
-        for (let i = 0; i < prices.length; i++) {
-          const rawEp = Number(times[i]);
-          const ep = rawEp > 1e12 ? Math.floor(rawEp / 1000) : Math.floor(rawEp);
-          const q = Number(prices[i]);
-          if (
-            Number.isFinite(ep) &&
-            Number.isFinite(q) &&
-            ep >= minAllowedEp &&
-            ep <= maxAllowedEp
-          ) {
-            if (ep === lastKeptEp) {
-              // Replace duplicate epoch with latest quote
-              batchQuotes[batchQuotes.length - 1] = q;
-            } else {
-              if (lastKeptEp !== -1 && ep < lastKeptEp) {
-                isSortedAsc = false;
-              }
-              batchEpochs.push(ep);
-              batchQuotes.push(q);
-              lastKeptEp = ep;
-            }
-          }
-        }
-
-        if (!isSortedAsc && batchEpochs.length > 1) {
-          // Rare fallback: sort only this small batch (<= 5000 items)
-          const order = batchEpochs.map((_, idx) => idx).sort((a, b) => batchEpochs[a] - batchEpochs[b]);
-          const sortedE: number[] = [];
-          const sortedQ: number[] = [];
-          let prevEp = -1;
-          for (let k = 0; k < order.length; k++) {
-            const idx = order[k];
-            const ep = batchEpochs[idx];
-            if (ep === prevEp) {
-              sortedQ[sortedQ.length - 1] = batchQuotes[idx];
-            } else {
-              sortedE.push(ep);
-              sortedQ.push(batchQuotes[idx]);
-              prevEp = ep;
-            }
-          }
-          batchEpochs.length = 0;
-          batchQuotes.length = 0;
-          for (let k = 0; k < sortedE.length; k++) {
-            batchEpochs.push(sortedE[k]);
-            batchQuotes.push(sortedQ[k]);
-          }
-        }
-
-        const addedInBatch = batchEpochs.length;
-        if (addedInBatch > 0) {
-          chunks.push({ epochs: batchEpochs, quotes: batchQuotes });
-          collectedCount += addedInBatch;
-          if (batchEpochs[0] < lowestAcceptedEpoch) {
-            lowestAcceptedEpoch = batchEpochs[0];
-          }
-        }
-
-        batchesCompleted++;
-        const dynamicEstimatedBatches = Math.max(
+      const reportProgress = (force = false) => {
+        const now = performance.now();
+        if (!force && now - lastUiUpdateAt < 80) return;
+        lastUiUpdateAt = now;
+        const elapsedSec = Math.max(0.1, (now - syncStartedAt) / 1000);
+        const speed = Math.round(totalCollected / elapsedSec);
+        const coveredSec = Math.max(0, serverLatestEpoch - Math.max(lowestCoveredEpoch, targetStartEpoch));
+        const timePct = targetWindowSeconds > 0 ? Math.round((coveredSec / targetWindowSeconds) * 100) : 0;
+        const tickPct = estimatedTotalTicks > 0 ? Math.round((totalCollected / estimatedTotalTicks) * 100) : 0;
+        const pct = Math.min(98, Math.max(4, Math.max(timePct, tickPct)));
+        const dynamicEstBatches = Math.max(
           batchesCompleted,
           Math.ceil(estimatedTotalTicks / Math.max(250, effectivePageSize))
         );
-
-        const coveredSec = Math.max(0, (serverLatestEpoch ?? latestBatchEpoch) - Math.max(earliestBatchEpoch, targetStartEpoch ?? earliestBatchEpoch));
-        const timePct = targetWindowSeconds > 0 ? Math.round((coveredSec / targetWindowSeconds) * 100) : 0;
-        const tickPct = estimatedTotalTicks > 0 ? Math.round((collectedCount / estimatedTotalTicks) * 100) : 0;
-        const pct = Math.min(98, Math.max(4, Math.max(timePct, tickPct)));
         const coverageLabel =
           clampedDays >= 7
             ? `${(coveredSec / 86400).toFixed(1)}d / ${clampedDays}d`
             : `${(coveredSec / 3600).toFixed(1)}h / ${(clampedDays * 24).toFixed(0)}h`;
-
         setBacktestSyncProgress({
           isSyncing: true,
           symbol: targetSymbol,
           daysRequested: clampedDays,
           batchesCompleted,
-          estimatedTotalBatches: dynamicEstimatedBatches,
-          ticksCollected: collectedCount,
+          estimatedTotalBatches: dynamicEstBatches,
+          ticksCollected: totalCollected,
           estimatedTotalTicks,
           percent: pct,
-          statusMessage: `Batch ${batchesCompleted}/${dynamicEstimatedBatches} · ${collectedCount.toLocaleString()} ticks (${coverageLabel})`,
+          statusMessage: `${totalCollected.toLocaleString()} real ticks · ${speed.toLocaleString()}/s (${coverageLabel})`,
           error: null,
         });
+      };
 
-        // Stop once we have walked all the way back to targetStartEpoch
-        if (targetStartEpoch !== null && earliestBatchEpoch <= targetStartEpoch) {
-          break;
-        }
+      reportProgress(true);
 
-        // Detect Deriv's archive limit (no new ticks added & earliest timestamp stopped moving backwards)
-        if (
-          addedInBatch === 0 &&
-          prevEarliestEpoch !== null &&
-          earliestBatchEpoch >= prevEarliestEpoch
-        ) {
-          stalledBatches++;
-          if (stalledBatches >= 2) {
-            archiveLimitReached = true;
-            break;
+      // 2. Partition remaining range [targetStartEpoch, firstBatchEarliestEpoch - 1] across parallel Deriv WebSockets
+      const remainingEndEpoch = Math.floor(rawAnchor.earliestBatchEpoch) - 1;
+      const sliceArrays: Array<Array<{ epochs: number[]; quotes: number[] }>> = [];
+
+      if (remainingEndEpoch >= targetStartEpoch) {
+        const remainingSpanSec = remainingEndEpoch - targetStartEpoch + 1;
+        const remainingEstTicks = remainingSpanSec / limitInfo.intervalSeconds;
+        const remainingEstBatches = Math.ceil(remainingEstTicks / Math.max(250, effectivePageSize));
+        const desiredWorkers = anchorWorker
+          ? remainingEstBatches >= 14
+            ? 6
+            : remainingEstBatches >= 5
+            ? 4
+            : remainingEstBatches >= 2
+            ? 2
+            : 1
+          : 1;
+
+        const sliceCount = desiredWorkers;
+        const sliceSpan = Math.ceil(remainingSpanSec / sliceCount);
+        const slices: Array<{ segStart: number; segEnd: number }> = [];
+        for (let s = 0; s < sliceCount; s++) {
+          const segStart = targetStartEpoch + s * sliceSpan;
+          const segEnd = s === sliceCount - 1 ? remainingEndEpoch : Math.min(remainingEndEpoch, segStart + sliceSpan - 1);
+          if (segStart <= segEnd) {
+            slices.push({ segStart, segEnd });
           }
-        } else {
-          stalledBatches = 0;
         }
 
-        prevEarliestEpoch = earliestBatchEpoch;
+        // Spin up isolated parallel sockets (reuse anchorWorker for slot 0)
+        const extraWorkers = await Promise.all(
+          slices.slice(1).map(() => createIsolatedHistorySocket(abortToken))
+        );
+        extraWorkers.forEach((w) => {
+          if (w) workersToClose.push(w);
+        });
+        const pool: Array<IsoWorker | null> = [anchorWorker, ...extraWorkers.filter((w): w is IsoWorker => Boolean(w))];
+        if (pool.length === 0) pool.push(null);
 
-        // Step strictly backwards from earliestBatchEpoch - 1 when 1s/2s ticks have clean integer epochs
-        if (typeof currentEnd === 'number' && earliestBatchEpoch >= currentEnd) {
-          currentEnd = Math.floor(currentEnd) - 1;
-        } else {
-          currentEnd = Math.floor(earliestBatchEpoch) - 1;
+        const sliceChunksResults: Array<Array<{ epochs: number[]; quotes: number[] }>> = slices.map(() => []);
+        let nextSliceIdx = 0;
+
+        const runWorkerLoop = async (initialWorker: IsoWorker | null, workerIdx: number) => {
+          let activeWorker = initialWorker;
+          let requestedCount = effectivePageSize;
+
+          while (!abortToken.aborted) {
+            const mySliceIdx = nextSliceIdx++;
+            if (mySliceIdx >= slices.length) break;
+            const { segStart, segEnd } = slices[mySliceIdx];
+            const myChunks = sliceChunksResults[mySliceIdx];
+
+            let currentEnd = segEnd;
+            let lowestAccepted = Infinity;
+            let stalledBatches = 0;
+            let prevEarliest: number | null = null;
+            let localBatchCount = 0;
+            const maxSegBatches = Math.max(40, Math.ceil(((segEnd - segStart + 1) / limitInfo.intervalSeconds) / 250) + 30);
+
+            while (!abortToken.aborted && localBatchCount < maxSegBatches && currentEnd >= segStart) {
+              let batchData: any = null;
+              let lastErr: any = null;
+
+              for (let attempt = 0; attempt < 6; attempt++) {
+                if (abortToken.aborted) break;
+                if (activeWorker && activeWorker.socket.readyState !== WebSocket.OPEN) {
+                  activeWorker.close();
+                  activeWorker = await createIsolatedHistorySocket(abortToken);
+                  if (activeWorker) workersToClose.push(activeWorker);
+                }
+                if (!activeWorker && (!ws.current || ws.current.readyState !== WebSocket.OPEN)) {
+                  lastErr = new Error('Deriv historical WebSocket disconnected during sync');
+                  await new Promise((r) => setTimeout(r, 700));
+                  continue;
+                }
+
+                try {
+                  batchData = await sendWithFallback(activeWorker, {
+                    symbol: targetSymbol,
+                    end: currentEnd,
+                    count: requestedCount,
+                    start: Math.max(1, segStart - 60),
+                  });
+                  lastErr = null;
+                  break;
+                } catch (err: any) {
+                  lastErr = err;
+                  const errCode = String(err?.code || '');
+                  const errMsg = String(err?.message || '').toLowerCase();
+                  if (errCode === 'InputValidationFailed' || errCode === 'WrongResponse' || errMsg.includes('count') || errMsg.includes('limit')) {
+                    if (requestedCount > 2000) requestedCount = 2000;
+                    else if (requestedCount > 1000) requestedCount = 1000;
+                    else break;
+                    await new Promise((r) => setTimeout(r, 150));
+                  } else if (errCode === 'RateLimit') {
+                    await new Promise((r) => setTimeout(r, 600 * (attempt + 1) + workerIdx * 120));
+                  } else if (errCode === 'RequestTimeout') {
+                    if (requestedCount > 2000) requestedCount = 2000;
+                    await new Promise((r) => setTimeout(r, 450 * (attempt + 1)));
+                  } else {
+                    break;
+                  }
+                }
+              }
+
+              if (abortToken.aborted) return;
+              if (lastErr) throw lastErr;
+
+              const cleaned = parseAndCleanHistoryBatch(
+                batchData,
+                segStart,
+                Math.min(segEnd, lowestAccepted - 1)
+              );
+
+              if (cleaned.rawCount === 0 || !Number.isFinite(cleaned.earliestBatchEpoch)) {
+                archiveLimitReached = true;
+                break;
+              }
+
+              if (cleaned.epochs.length > 0) {
+                myChunks.push({ epochs: cleaned.epochs, quotes: cleaned.quotes });
+                totalCollected += cleaned.epochs.length;
+                if (cleaned.epochs[0] < lowestAccepted) {
+                  lowestAccepted = cleaned.epochs[0];
+                }
+                if (cleaned.epochs[0] < lowestCoveredEpoch) {
+                  lowestCoveredEpoch = cleaned.epochs[0];
+                }
+              }
+
+              localBatchCount++;
+              batchesCompleted++;
+              reportProgress(false);
+
+              if (cleaned.earliestBatchEpoch <= segStart) {
+                break;
+              }
+
+              if (
+                cleaned.epochs.length === 0 &&
+                prevEarliest !== null &&
+                cleaned.earliestBatchEpoch >= prevEarliest
+              ) {
+                stalledBatches++;
+                if (stalledBatches >= 2) {
+                  archiveLimitReached = true;
+                  break;
+                }
+              } else {
+                stalledBatches = 0;
+              }
+
+              prevEarliest = cleaned.earliestBatchEpoch;
+              currentEnd =
+                cleaned.earliestBatchEpoch >= currentEnd
+                  ? Math.floor(currentEnd) - 1
+                  : Math.floor(cleaned.earliestBatchEpoch) - 1;
+
+              // Minimal cooperative yield keeps UI smooth without adding 110-260ms dead time per batch
+              if (localBatchCount % 4 === 0) {
+                await new Promise((r) => setTimeout(r, 0));
+              }
+            }
+          }
+        };
+
+        await Promise.all(pool.map((w, idx) => runWorkerLoop(w, idx)));
+        if (abortToken.aborted) return null;
+
+        for (let s = 0; s < sliceChunksResults.length; s++) {
+          sliceArrays.push(sliceChunksResults[s]);
         }
-
-        // Stay comfortably under Deriv rate limits; slow slightly if crossing > 55 days old
-        const isDeepHistory =
-          serverLatestEpoch !== null &&
-          typeof currentEnd === 'number' &&
-          serverLatestEpoch - currentEnd > 55 * 86400;
-        await new Promise((r) => setTimeout(r, isDeepHistory ? 260 : 110));
       }
 
-      if (abortToken.aborted) return null;
+      // Append anchor batch as the newest slice
+      sliceArrays.push(anchorChunks);
 
-      if (collectedCount === 0) {
+      const merged = mergeSliceChunksDedup(sliceArrays);
+      if (merged.epochs.length === 0) {
         throw new Error('Deriv returned no historical ticks for the selected window.');
-      }
-
-      // Flatten chunks from oldest -> newest into contiguous arrays with zero sorting overhead
-      const epochs = new Array<number>(collectedCount);
-      const quotes = new Array<number>(collectedCount);
-      let writeIdx = 0;
-      for (let c = chunks.length - 1; c >= 0; c--) {
-        const chunk = chunks[c];
-        for (let i = 0; i < chunk.epochs.length; i++) {
-          epochs[writeIdx] = chunk.epochs[i];
-          quotes[writeIdx] = chunk.quotes[i];
-          writeIdx++;
-        }
-        // Release chunk references early for GC during very large (30d–60d) syncs
-        chunks[c] = { epochs: [], quotes: [] };
       }
 
       const pack: BacktestTickPack = {
@@ -3028,12 +3367,12 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         daysRequested: clampedDays,
         intervalSeconds: limitInfo.intervalSeconds,
         ticksPerDay: limitInfo.ticksPerDay,
-        tickCount: quotes.length,
-        startEpoch: epochs[0],
-        endEpoch: epochs[epochs.length - 1],
+        tickCount: merged.quotes.length,
+        startEpoch: merged.epochs[0],
+        endEpoch: merged.epochs[merged.epochs.length - 1],
         syncedAt: Date.now(),
-        epochs,
-        quotes,
+        epochs: merged.epochs,
+        quotes: merged.quotes,
         mode: 'days',
         liveAddedTicks: 0,
       };
@@ -3042,6 +3381,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       setBacktestPack(pack);
       await saveBacktestPackToStore(pack);
 
+      const elapsedSec = Math.max(0.1, (performance.now() - syncStartedAt) / 1000);
       const finalCoveredSeconds = pack.endEpoch - pack.startEpoch;
       const finalCoveredDays = (finalCoveredSeconds / 86400).toFixed(1);
       const finalCoveredHours = (finalCoveredSeconds / 3600).toFixed(1);
@@ -3059,16 +3399,16 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         estimatedTotalTicks: pack.tickCount,
         percent: 100,
         statusMessage: hitArchiveCeiling
-          ? `Synced ${pack.tickCount.toLocaleString()} ticks (${finalSpanText} — Deriv archive limit reached)`
-          : `Synced ${pack.tickCount.toLocaleString()} real ticks (${finalSpanText})`,
+          ? `Synced ${pack.tickCount.toLocaleString()} real ticks in ${elapsedSec.toFixed(1)}s (${finalSpanText} — archive limit)`
+          : `Synced ${pack.tickCount.toLocaleString()} real ticks in ${elapsedSec.toFixed(1)}s (${finalSpanText})`,
         error: null,
       });
 
       toast({
         title: hitArchiveCeiling ? 'Tick Pack Synced (Archive Limit)' : 'Tick Pack Synchronized',
         description: hitArchiveCeiling
-          ? `Deriv only returned ${finalSpanText} (${pack.tickCount.toLocaleString()} ticks) out of ${clampedDays}d requested for ${pack.marketName}. All available history has been saved.`
-          : `Collected ${pack.tickCount.toLocaleString()} real Deriv ticks covering ${finalSpanText} (${clampedDays}d) for ${pack.marketName}.`,
+          ? `Deriv only returned ${finalSpanText} (${pack.tickCount.toLocaleString()} real ticks in ${elapsedSec.toFixed(1)}s) out of ${clampedDays}d requested for ${pack.marketName}. All available history has been saved.`
+          : `Collected ${pack.tickCount.toLocaleString()} real Deriv ticks covering ${finalSpanText} (${clampedDays}d) in ${elapsedSec.toFixed(1)}s for ${pack.marketName}.`,
       });
 
       return pack;
@@ -3088,14 +3428,9 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       });
       return null;
     } finally {
-      if (usingDedicatedSocket && historySocket) {
-        try { historySocket.close(); } catch {}
-        if (backtestHistoryWsRef.current === historySocket) {
-          backtestHistoryWsRef.current = null;
-        }
-      }
+      workersToClose.forEach((w) => w.close());
     }
-  }, [markets, openDedicatedHistorySocket, sendBacktestHistoryOnSocket]);
+  }, [markets, createIsolatedHistorySocket, sendBacktestHistoryOnSocket]);
 
   const syncBacktestPackByCount = useCallback(async (count: number, symbolOverride?: string): Promise<BacktestTickPack | null> => {
     const targetSymbol = symbolOverride || selectedSymbolRef.current;
@@ -3106,6 +3441,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
 
     backtestAbortRef.current = { aborted: false };
     const abortToken = backtestAbortRef.current;
+    const syncStartedAt = performance.now();
 
     setBacktestSyncProgress({
       isSyncing: true,
@@ -3120,22 +3456,23 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       error: null,
     });
 
-    let historySocket: WebSocket | null = await openDedicatedHistorySocket(abortToken);
-    let usingDedicatedSocket = Boolean(historySocket);
+    type IsoWorker = {
+      socket: WebSocket;
+      sendHistory: (payload: { symbol: string; end: number | 'latest'; count: number; start?: number }) => Promise<any>;
+      close: () => void;
+    };
+
+    const workersToClose: IsoWorker[] = [];
+    const anchorWorker = await createIsolatedHistorySocket(abortToken);
+    if (anchorWorker) workersToClose.push(anchorWorker);
 
     if (abortToken.aborted) {
-      if (historySocket) {
-        try { historySocket.close(); } catch {}
-      }
+      workersToClose.forEach((w) => w.close());
       return null;
     }
 
-    if (!historySocket && ws.current && ws.current.readyState === WebSocket.OPEN) {
-      historySocket = ws.current;
-      usingDedicatedSocket = false;
-    }
-
-    if (!historySocket || historySocket.readyState !== WebSocket.OPEN) {
+    const useFallbackPrimary = !anchorWorker && Boolean(ws.current && ws.current.readyState === WebSocket.OPEN);
+    if (!anchorWorker && !useFallbackPrimary) {
       setBacktestSyncProgress((prev) => ({
         ...prev,
         isSyncing: false,
@@ -3150,145 +3487,249 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       return null;
     }
 
-    const tickMap = new Map<number, number>();
-    let currentEnd: number | 'latest' = 'latest';
-    let countWindowStartEpoch: number | undefined;
-    let batchesCompleted = 0;
-    let requestedCount = Math.min(limitInfo.maxTicksPerRequest, targetCount);
-    let stalledBatches = 0;
-    let prevEarliestEpoch: number | null = null;
-    const maxSafetyBatches = Math.max(200, Math.ceil(targetCount / 250) + 20);
+    const sendWithFallback = async (
+      worker: IsoWorker | null,
+      payload: { symbol: string; end: number | 'latest'; count: number; start?: number }
+    ) => {
+      if (worker) return worker.sendHistory(payload);
+      if (ws.current && ws.current.readyState === WebSocket.OPEN) {
+        return sendBacktestHistoryOnSocket(ws.current, payload);
+      }
+      throw Object.assign(new Error('Deriv historical WebSocket disconnected'), { code: 'RequestTimeout' });
+    };
 
     try {
-      while (!abortToken.aborted && tickMap.size < targetCount && batchesCompleted < maxSafetyBatches) {
-        const remaining = targetCount - tickMap.size;
-        const batchReqCount = Math.max(1, Math.min(requestedCount, remaining));
-
-        let batchData: any = null;
-        let lastErr: any = null;
-
-        for (let attempt = 0; attempt < 6; attempt++) {
-          if (abortToken.aborted) break;
-          if (!historySocket || historySocket.readyState !== WebSocket.OPEN) {
-            if (usingDedicatedSocket) {
-              historySocket = await openDedicatedHistorySocket(abortToken);
-              usingDedicatedSocket = Boolean(historySocket);
-            }
-            if ((!historySocket || historySocket.readyState !== WebSocket.OPEN) && ws.current?.readyState === WebSocket.OPEN) {
-              historySocket = ws.current;
-              usingDedicatedSocket = false;
-            }
-            if (!historySocket || historySocket.readyState !== WebSocket.OPEN) {
-              lastErr = new Error('Deriv historical WebSocket disconnected during sync');
-              await new Promise((r) => setTimeout(r, 900));
-              continue;
-            }
-          }
-
-          try {
-            batchData = await sendBacktestHistoryOnSocket(historySocket, {
-              symbol: targetSymbol,
-              end: currentEnd,
-              count: batchReqCount,
-              start: countWindowStartEpoch,
-            });
-            lastErr = null;
-            break;
-          } catch (err: any) {
-            lastErr = err;
-            const errCode = String(err?.code || '');
-            const errMsg = String(err?.message || '').toLowerCase();
-            if (
-              errCode === 'InputValidationFailed' ||
-              errCode === 'WrongResponse' ||
-              errMsg.includes('count') ||
-              errMsg.includes('limit')
-            ) {
-              if (requestedCount > 2000) requestedCount = 2000;
-              else if (requestedCount > 1000) requestedCount = 1000;
-              else break;
-              await new Promise((r) => setTimeout(r, 250));
-            } else if (errCode === 'RateLimit' || errCode === 'RequestTimeout') {
-              if (errCode === 'RequestTimeout' && requestedCount > 2000) {
-                requestedCount = 2000;
-              }
-              await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));
-            } else {
-              break;
-            }
-          }
-        }
-
+      // 1. Anchor batch
+      let anchorReqCount = Math.min(limitInfo.maxTicksPerRequest, targetCount);
+      let anchorBatch: any = null;
+      let anchorErr: any = null;
+      for (let attempt = 0; attempt < 5; attempt++) {
         if (abortToken.aborted) return null;
-        if (lastErr) throw lastErr;
-
-        const prices: number[] = Array.isArray(batchData?.history?.prices) ? batchData.history.prices : [];
-        const times: number[] = Array.isArray(batchData?.history?.times) ? batchData.history.times : [];
-        if (prices.length === 0 || times.length === 0) break;
-
-        let earliestBatchEpoch = Infinity;
-        let latestBatchEpoch = -Infinity;
-        const sizeBefore = tickMap.size;
-        for (let i = 0; i < prices.length; i++) {
-          const rawEp = Number(times[i]);
-          const ep = rawEp > 1e12 ? Math.floor(rawEp / 1000) : Math.floor(rawEp);
-          const q = Number(prices[i]);
-          if (Number.isFinite(ep) && ep > 0 && Number.isFinite(q)) {
-            if (ep < earliestBatchEpoch) earliestBatchEpoch = ep;
-            if (ep > latestBatchEpoch) latestBatchEpoch = ep;
-            tickMap.set(ep, q);
+        try {
+          anchorBatch = await sendWithFallback(anchorWorker, {
+            symbol: targetSymbol,
+            end: 'latest',
+            count: anchorReqCount,
+          });
+          anchorErr = null;
+          break;
+        } catch (err: any) {
+          anchorErr = err;
+          const code = String(err?.code || '');
+          const msg = String(err?.message || '').toLowerCase();
+          if (code === 'InputValidationFailed' || code === 'WrongResponse' || msg.includes('count') || msg.includes('limit')) {
+            if (anchorReqCount > 2000) anchorReqCount = 2000;
+            else if (anchorReqCount > 1000) anchorReqCount = 1000;
+            else break;
+            await new Promise((r) => setTimeout(r, 150));
+          } else if (code === 'RateLimit' || code === 'RequestTimeout') {
+            await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+          } else {
+            break;
           }
         }
-        if (countWindowStartEpoch === undefined && Number.isFinite(latestBatchEpoch)) {
-          // Keep within 30 days (< Deriv 60-day bucket) so Last-N > 1 day works cleanly without rate throttling
-          countWindowStartEpoch = Math.max(1, latestBatchEpoch - 30 * 86400);
-        }
-        const addedInBatch = tickMap.size - sizeBefore;
-        batchesCompleted++;
+      }
+      if (abortToken.aborted) return null;
+      if (anchorErr) throw anchorErr;
 
-        const pct = Math.min(98, Math.max(5, Math.round((tickMap.size / targetCount) * 100)));
+      const rawAnchor = parseAndCleanHistoryBatch(anchorBatch, 0, Infinity);
+      if (rawAnchor.epochs.length === 0) {
+        throw new Error('Deriv returned no historical ticks.');
+      }
+
+      let batchesCompleted = 1;
+      let totalCollected = rawAnchor.epochs.length;
+      const effectivePageSize = Math.max(250, Math.min(anchorReqCount, rawAnchor.rawCount || anchorReqCount));
+      const sliceArrays: Array<Array<{ epochs: number[]; quotes: number[] }>> = [];
+      let lastUiUpdateAt = 0;
+
+      const reportProgress = (force = false) => {
+        const now = performance.now();
+        if (!force && now - lastUiUpdateAt < 80) return;
+        lastUiUpdateAt = now;
+        const elapsedSec = Math.max(0.1, (now - syncStartedAt) / 1000);
+        const speed = Math.round(totalCollected / elapsedSec);
+        const pct = Math.min(98, Math.max(5, Math.round((totalCollected / targetCount) * 100)));
         setBacktestSyncProgress({
           isSyncing: true,
           symbol: targetSymbol,
           daysRequested: 0,
           batchesCompleted,
           estimatedTotalBatches: Math.max(batchesCompleted, estimatedTotalBatches),
-          ticksCollected: tickMap.size,
+          ticksCollected: Math.min(totalCollected, targetCount),
           estimatedTotalTicks: targetCount,
           percent: pct,
-          statusMessage: `Loaded ${tickMap.size.toLocaleString()} / ${targetCount.toLocaleString()} real ticks...`,
+          statusMessage: `${Math.min(totalCollected, targetCount).toLocaleString()} / ${targetCount.toLocaleString()} real ticks · ${speed.toLocaleString()}/s`,
           error: null,
         });
+      };
 
-        if (!Number.isFinite(earliestBatchEpoch)) break;
-        if (addedInBatch === 0 && prevEarliestEpoch !== null && earliestBatchEpoch >= prevEarliestEpoch) {
-          stalledBatches++;
-          if (stalledBatches >= 2) break;
-        } else {
-          stalledBatches = 0;
+      reportProgress(true);
+
+      // 2. If more ticks are needed, fetch estimated window across parallel workers
+      if (totalCollected < targetCount && Number.isFinite(rawAnchor.earliestBatchEpoch)) {
+        const remaining = targetCount - totalCollected;
+        const windowSeconds = Math.ceil(remaining * limitInfo.intervalSeconds * 1.12);
+        const segEndAll = Math.floor(rawAnchor.earliestBatchEpoch) - 1;
+        const segStartAll = Math.max(1, segEndAll - windowSeconds + 1);
+        const spanSec = Math.max(1, segEndAll - segStartAll + 1);
+        const remainingBatches = Math.ceil(remaining / effectivePageSize);
+        const desiredWorkers = anchorWorker
+          ? remainingBatches >= 12
+            ? 6
+            : remainingBatches >= 4
+            ? 4
+            : remainingBatches >= 2
+            ? 2
+            : 1
+          : 1;
+
+        const sliceSpan = Math.ceil(spanSec / desiredWorkers);
+        const slices: Array<{ segStart: number; segEnd: number }> = [];
+        for (let s = 0; s < desiredWorkers; s++) {
+          const segStart = segStartAll + s * sliceSpan;
+          const segEnd = s === desiredWorkers - 1 ? segEndAll : Math.min(segEndAll, segStart + sliceSpan - 1);
+          if (segStart <= segEnd) slices.push({ segStart, segEnd });
         }
-        prevEarliestEpoch = earliestBatchEpoch;
-        currentEnd = Math.floor(earliestBatchEpoch) - 1;
-        await new Promise((r) => setTimeout(r, 110));
+
+        const extraWorkers = await Promise.all(
+          slices.slice(1).map(() => createIsolatedHistorySocket(abortToken))
+        );
+        extraWorkers.forEach((w) => {
+          if (w) workersToClose.push(w);
+        });
+        const pool: Array<IsoWorker | null> = [anchorWorker, ...extraWorkers.filter((w): w is IsoWorker => Boolean(w))];
+        if (pool.length === 0) pool.push(null);
+
+        const sliceResults: Array<Array<{ epochs: number[]; quotes: number[] }>> = slices.map(() => []);
+        let nextSliceIdx = 0;
+
+        await Promise.all(
+          pool.map(async (initialWorker, workerIdx) => {
+            let activeWorker = initialWorker;
+            let requestedCount = effectivePageSize;
+
+            while (!abortToken.aborted) {
+              const myIdx = nextSliceIdx++;
+              if (myIdx >= slices.length) break;
+              const { segStart, segEnd } = slices[myIdx];
+              const myChunks = sliceResults[myIdx];
+              let curEnd = segEnd;
+              let lowestAcc = Infinity;
+              let prevEarliest: number | null = null;
+              let stalled = 0;
+              let localCount = 0;
+
+              while (!abortToken.aborted && curEnd >= segStart && localCount < 80) {
+                let batchData: any = null;
+                let lastErr: any = null;
+                for (let attempt = 0; attempt < 5; attempt++) {
+                  if (abortToken.aborted) return;
+                  if (activeWorker && activeWorker.socket.readyState !== WebSocket.OPEN) {
+                    activeWorker.close();
+                    activeWorker = await createIsolatedHistorySocket(abortToken);
+                    if (activeWorker) workersToClose.push(activeWorker);
+                  }
+                  try {
+                    batchData = await sendWithFallback(activeWorker, {
+                      symbol: targetSymbol,
+                      end: curEnd,
+                      count: requestedCount,
+                      start: Math.max(1, segStart - 60),
+                    });
+                    lastErr = null;
+                    break;
+                  } catch (err: any) {
+                    lastErr = err;
+                    const code = String(err?.code || '');
+                    if (code === 'RateLimit') {
+                      await new Promise((r) => setTimeout(r, 600 * (attempt + 1) + workerIdx * 100));
+                    } else if (code === 'RequestTimeout') {
+                      if (requestedCount > 2000) requestedCount = 2000;
+                      await new Promise((r) => setTimeout(r, 450 * (attempt + 1)));
+                    } else {
+                      break;
+                    }
+                  }
+                }
+                if (lastErr) throw lastErr;
+                const cleaned = parseAndCleanHistoryBatch(batchData, segStart, Math.min(segEnd, lowestAcc - 1));
+                if (cleaned.rawCount === 0 || !Number.isFinite(cleaned.earliestBatchEpoch)) break;
+                if (cleaned.epochs.length > 0) {
+                  myChunks.push({ epochs: cleaned.epochs, quotes: cleaned.quotes });
+                  totalCollected += cleaned.epochs.length;
+                  if (cleaned.epochs[0] < lowestAcc) lowestAcc = cleaned.epochs[0];
+                }
+                localCount++;
+                batchesCompleted++;
+                reportProgress(false);
+                if (cleaned.earliestBatchEpoch <= segStart) break;
+                if (cleaned.epochs.length === 0 && prevEarliest !== null && cleaned.earliestBatchEpoch >= prevEarliest) {
+                  stalled++;
+                  if (stalled >= 2) break;
+                } else {
+                  stalled = 0;
+                }
+                prevEarliest = cleaned.earliestBatchEpoch;
+                curEnd = cleaned.earliestBatchEpoch >= curEnd ? Math.floor(curEnd) - 1 : Math.floor(cleaned.earliestBatchEpoch) - 1;
+              }
+            }
+          })
+        );
+
+        if (abortToken.aborted) return null;
+        for (let s = 0; s < sliceResults.length; s++) {
+          sliceArrays.push(sliceResults[s]);
+        }
       }
 
-      if (abortToken.aborted) return null;
+      sliceArrays.push([{ epochs: rawAnchor.epochs, quotes: rawAnchor.quotes }]);
+      let merged = mergeSliceChunksDedup(sliceArrays);
 
-      let sortedEntries = Array.from(tickMap.entries()).sort((a, b) => a[0] - b[0]);
-      if (sortedEntries.length === 0) {
+      // 3. Quick top-up backwards if market gaps left us slightly short of targetCount
+      let topUpSafety = 0;
+      let topUpEnd = merged.epochs.length > 0 ? merged.epochs[0] - 1 : 0;
+      const topUpChunks: Array<{ epochs: number[]; quotes: number[] }> = [];
+      while (!abortToken.aborted && merged.epochs.length + topUpChunks.reduce((acc, c) => acc + c.epochs.length, 0) < targetCount && topUpEnd > 0 && topUpSafety < 20) {
+        const needed = targetCount - (merged.epochs.length + topUpChunks.reduce((acc, c) => acc + c.epochs.length, 0));
+        const topUpStart = Math.max(1, topUpEnd - Math.ceil(needed * limitInfo.intervalSeconds * 2) - 120);
+        try {
+          const batchData = await sendWithFallback(anchorWorker, {
+            symbol: targetSymbol,
+            end: topUpEnd,
+            count: Math.min(effectivePageSize, Math.max(50, needed)),
+            start: topUpStart,
+          });
+          const cleaned = parseAndCleanHistoryBatch(batchData, 1, topUpEnd);
+          if (cleaned.epochs.length === 0) break;
+          topUpChunks.push({ epochs: cleaned.epochs, quotes: cleaned.quotes });
+          totalCollected += cleaned.epochs.length;
+          topUpEnd = cleaned.epochs[0] - 1;
+          batchesCompleted++;
+          topUpSafety++;
+          reportProgress(false);
+        } catch {
+          break;
+        }
+      }
+
+      if (topUpChunks.length > 0) {
+        merged = mergeSliceChunksDedup([topUpChunks, [{ epochs: merged.epochs, quotes: merged.quotes }]]);
+      }
+
+      if (merged.epochs.length === 0) {
         throw new Error('Deriv returned no historical ticks.');
       }
-      if (sortedEntries.length > targetCount) {
-        sortedEntries = sortedEntries.slice(sortedEntries.length - targetCount);
+
+      let epochs = merged.epochs;
+      let quotes = merged.quotes;
+      if (epochs.length > targetCount) {
+        const sliceFrom = epochs.length - targetCount;
+        epochs = epochs.slice(sliceFrom);
+        quotes = quotes.slice(sliceFrom);
       }
 
-      const epochs = new Array<number>(sortedEntries.length);
-      const quotes = new Array<number>(sortedEntries.length);
-      for (let i = 0; i < sortedEntries.length; i++) {
-        epochs[i] = sortedEntries[i][0];
-        quotes[i] = sortedEntries[i][1];
-      }
-
+      const elapsedSec = Math.max(0.1, (performance.now() - syncStartedAt) / 1000);
       const coveredDays = Math.max(0.01, Number(((epochs[epochs.length - 1] - epochs[0]) / 86400).toFixed(3)));
       const pack: BacktestTickPack = {
         symbol: targetSymbol,
@@ -3320,13 +3761,13 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         ticksCollected: pack.tickCount,
         estimatedTotalTicks: pack.tickCount,
         percent: 100,
-        statusMessage: `Synced last ${pack.tickCount.toLocaleString()} real ticks`,
+        statusMessage: `Synced last ${pack.tickCount.toLocaleString()} real ticks in ${elapsedSec.toFixed(1)}s`,
         error: null,
       });
 
       toast({
         title: 'Tick Pack Synchronized',
-        description: `Loaded the latest ${pack.tickCount.toLocaleString()} real Deriv ticks for ${pack.marketName}.`,
+        description: `Loaded the latest ${pack.tickCount.toLocaleString()} real Deriv ticks in ${elapsedSec.toFixed(1)}s for ${pack.marketName}.`,
       });
 
       return pack;
@@ -3346,14 +3787,9 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       });
       return null;
     } finally {
-      if (usingDedicatedSocket && historySocket) {
-        try { historySocket.close(); } catch {}
-        if (backtestHistoryWsRef.current === historySocket) {
-          backtestHistoryWsRef.current = null;
-        }
-      }
+      workersToClose.forEach((w) => w.close());
     }
-  }, [markets, openDedicatedHistorySocket, sendBacktestHistoryOnSocket]);
+  }, [markets, createIsolatedHistorySocket, sendBacktestHistoryOnSocket]);
 
   const syncBacktestPackByDate = useCallback(async (dateIso: string, symbolOverride?: string): Promise<BacktestTickPack | null> => {
     const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateIso || '').trim());
@@ -3405,6 +3841,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
 
     backtestAbortRef.current = { aborted: false };
     const abortToken = backtestAbortRef.current;
+    const syncStartedAt = performance.now();
 
     setBacktestSyncProgress({
       isSyncing: true,
@@ -3419,22 +3856,23 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       error: null,
     });
 
-    let historySocket: WebSocket | null = await openDedicatedHistorySocket(abortToken);
-    let usingDedicatedSocket = Boolean(historySocket);
+    type IsoWorker = {
+      socket: WebSocket;
+      sendHistory: (payload: { symbol: string; end: number | 'latest'; count: number; start?: number }) => Promise<any>;
+      close: () => void;
+    };
+
+    const workersToClose: IsoWorker[] = [];
+    const anchorWorker = await createIsolatedHistorySocket(abortToken);
+    if (anchorWorker) workersToClose.push(anchorWorker);
 
     if (abortToken.aborted) {
-      if (historySocket) {
-        try { historySocket.close(); } catch {}
-      }
+      workersToClose.forEach((w) => w.close());
       return null;
     }
 
-    if (!historySocket && ws.current && ws.current.readyState === WebSocket.OPEN) {
-      historySocket = ws.current;
-      usingDedicatedSocket = false;
-    }
-
-    if (!historySocket || historySocket.readyState !== WebSocket.OPEN) {
+    const useFallbackPrimary = !anchorWorker && Boolean(ws.current && ws.current.readyState === WebSocket.OPEN);
+    if (!anchorWorker && !useFallbackPrimary) {
       setBacktestSyncProgress((prev) => ({
         ...prev,
         isSyncing: false,
@@ -3449,251 +3887,210 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       return null;
     }
 
-    const chunks: Array<{ epochs: number[]; quotes: number[] }> = [];
-    let collectedCount = 0;
-    let lowestAcceptedEpoch = Infinity;
-    let effectiveEndEpoch = windowEndEpoch;
-    let archiveLimitReached = false;
-    let currentEnd: number | 'latest' = isToday ? 'latest' : dayEndEpoch;
-    let batchesCompleted = 0;
-    let requestedCount = limitInfo.maxTicksPerRequest;
-    let effectivePageSize = limitInfo.maxTicksPerRequest;
-    let stalledBatches = 0;
-    let prevEarliestEpoch: number | null = null;
-    const isDeepHistory = nowEpoch - dayStartEpoch > 55 * 86400;
-    const maxSafetyBatches = Math.max(200, Math.ceil(estimatedTotalTicks / 500) + 40);
+    const sendWithFallback = async (
+      worker: IsoWorker | null,
+      payload: { symbol: string; end: number | 'latest'; count: number; start?: number }
+    ) => {
+      if (worker) return worker.sendHistory(payload);
+      if (ws.current && ws.current.readyState === WebSocket.OPEN) {
+        return sendBacktestHistoryOnSocket(ws.current, payload);
+      }
+      throw Object.assign(new Error('Deriv historical WebSocket disconnected'), { code: 'RequestTimeout' });
+    };
 
     try {
-      while (!abortToken.aborted && batchesCompleted < maxSafetyBatches) {
-        let batchData: any = null;
-        let lastErr: any = null;
+      let effectiveEndEpoch = windowEndEpoch;
+      let totalCollected = 0;
+      let batchesCompleted = 0;
+      let archiveLimitReached = false;
+      let lowestCoveredEpoch = effectiveEndEpoch;
+      let lastUiUpdateAt = 0;
+      const sliceArrays: Array<Array<{ epochs: number[]; quotes: number[] }>> = [];
 
-        for (let attempt = 0; attempt < 6; attempt++) {
-          if (abortToken.aborted) break;
-
-          if (!historySocket || historySocket.readyState !== WebSocket.OPEN) {
-            if (usingDedicatedSocket) {
-              historySocket = await openDedicatedHistorySocket(abortToken);
-              usingDedicatedSocket = Boolean(historySocket);
-            }
-            if ((!historySocket || historySocket.readyState !== WebSocket.OPEN) && ws.current?.readyState === WebSocket.OPEN) {
-              historySocket = ws.current;
-              usingDedicatedSocket = false;
-            }
-            if (!historySocket || historySocket.readyState !== WebSocket.OPEN) {
-              lastErr = new Error('Deriv historical WebSocket disconnected during sync');
-              await new Promise((r) => setTimeout(r, 900));
-              continue;
-            }
-          }
-
-          try {
-            // Explicitly pass `start` so Deriv never defaults historical queries to 1 day ago
-            batchData = await sendBacktestHistoryOnSocket(historySocket, {
-              symbol: targetSymbol,
-              end: currentEnd,
-              count: requestedCount,
-              start: Math.max(1, dayStartEpoch - 60),
-            });
-            lastErr = null;
-            break;
-          } catch (err: any) {
-            lastErr = err;
-            const errCode = String(err?.code || '');
-            const errMsg = String(err?.message || '').toLowerCase();
-            if (
-              errCode === 'InputValidationFailed' ||
-              errCode === 'WrongResponse' ||
-              errMsg.includes('count') ||
-              errMsg.includes('limit')
-            ) {
-              if (requestedCount > 2000) requestedCount = 2000;
-              else if (requestedCount > 1000) requestedCount = 1000;
-              else break;
-              await new Promise((r) => setTimeout(r, 250));
-            } else if (errCode === 'RateLimit' || errCode === 'RequestTimeout') {
-              if (errCode === 'RequestTimeout' && requestedCount > 2000) {
-                requestedCount = 2000;
-              }
-              await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));
-            } else {
-              break;
-            }
-          }
-        }
-
-        if (abortToken.aborted) return null;
-        if (lastErr) throw lastErr;
-
-        const prices: number[] = Array.isArray(batchData?.history?.prices) ? batchData.history.prices : [];
-        const times: number[] = Array.isArray(batchData?.history?.times) ? batchData.history.times : [];
-
-        if (prices.length === 0 || times.length === 0) {
-          archiveLimitReached = true;
-          break;
-        }
-
-        let earliestBatchEpoch = Infinity;
-        let latestBatchEpoch = -Infinity;
-        for (let i = 0; i < times.length; i++) {
-          const rawEp = Number(times[i]);
-          const ep = rawEp > 1e12 ? Math.floor(rawEp / 1000) : Math.floor(rawEp);
-          if (Number.isFinite(ep) && ep > 0) {
-            if (ep < earliestBatchEpoch) earliestBatchEpoch = ep;
-            if (ep > latestBatchEpoch) latestBatchEpoch = ep;
-          }
-        }
-
-        if (!Number.isFinite(earliestBatchEpoch) || !Number.isFinite(latestBatchEpoch)) {
-          archiveLimitReached = true;
-          break;
-        }
-
-        if (batchesCompleted === 0) {
-          if (isToday) {
-            effectiveEndEpoch = Math.min(dayEndEpoch, latestBatchEpoch);
-          }
-          if (prices.length > 0 && prices.length < effectivePageSize) {
-            effectivePageSize = Math.max(250, prices.length);
-          }
-        }
-
-        const maxAllowedEp = Math.min(effectiveEndEpoch, lowestAcceptedEpoch - 1);
-        const batchEpochs: number[] = [];
-        const batchQuotes: number[] = [];
-        let lastKeptEp = -1;
-        let isSortedAsc = true;
-
-        for (let i = 0; i < prices.length; i++) {
-          const rawEp = Number(times[i]);
-          const ep = rawEp > 1e12 ? Math.floor(rawEp / 1000) : Math.floor(rawEp);
-          const q = Number(prices[i]);
-          if (
-            Number.isFinite(ep) &&
-            Number.isFinite(q) &&
-            ep >= dayStartEpoch &&
-            ep <= maxAllowedEp
-          ) {
-            if (ep === lastKeptEp) {
-              batchQuotes[batchQuotes.length - 1] = q;
-            } else {
-              if (lastKeptEp !== -1 && ep < lastKeptEp) {
-                isSortedAsc = false;
-              }
-              batchEpochs.push(ep);
-              batchQuotes.push(q);
-              lastKeptEp = ep;
-            }
-          }
-        }
-
-        if (!isSortedAsc && batchEpochs.length > 1) {
-          const order = batchEpochs.map((_, idx) => idx).sort((a, b) => batchEpochs[a] - batchEpochs[b]);
-          const sortedE: number[] = [];
-          const sortedQ: number[] = [];
-          let prevEp = -1;
-          for (let k = 0; k < order.length; k++) {
-            const idx = order[k];
-            const ep = batchEpochs[idx];
-            if (ep === prevEp) {
-              sortedQ[sortedQ.length - 1] = batchQuotes[idx];
-            } else {
-              sortedE.push(ep);
-              sortedQ.push(batchQuotes[idx]);
-              prevEp = ep;
-            }
-          }
-          batchEpochs.length = 0;
-          batchQuotes.length = 0;
-          for (let k = 0; k < sortedE.length; k++) {
-            batchEpochs.push(sortedE[k]);
-            batchQuotes.push(sortedQ[k]);
-          }
-        }
-
-        const addedInBatch = batchEpochs.length;
-        if (addedInBatch > 0) {
-          chunks.push({ epochs: batchEpochs, quotes: batchQuotes });
-          collectedCount += addedInBatch;
-          if (batchEpochs[0] < lowestAcceptedEpoch) {
-            lowestAcceptedEpoch = batchEpochs[0];
-          }
-        }
-
-        batchesCompleted++;
-        const dynamicEstimatedBatches = Math.max(
-          batchesCompleted,
-          Math.ceil(estimatedTotalTicks / Math.max(250, effectivePageSize))
-        );
-
-        const coveredSec = Math.max(0, effectiveEndEpoch - Math.max(earliestBatchEpoch, dayStartEpoch));
+      const reportProgress = (force = false) => {
+        const nowMs = performance.now();
+        if (!force && nowMs - lastUiUpdateAt < 80) return;
+        lastUiUpdateAt = nowMs;
+        const elapsedSec = Math.max(0.1, (nowMs - syncStartedAt) / 1000);
+        const speed = Math.round(totalCollected / elapsedSec);
+        const coveredSec = Math.max(0, effectiveEndEpoch - Math.max(lowestCoveredEpoch, dayStartEpoch));
         const timePct = targetWindowSeconds > 0 ? Math.round((coveredSec / targetWindowSeconds) * 100) : 0;
-        const tickPct = estimatedTotalTicks > 0 ? Math.round((collectedCount / estimatedTotalTicks) * 100) : 0;
+        const tickPct = estimatedTotalTicks > 0 ? Math.round((totalCollected / estimatedTotalTicks) * 100) : 0;
         const pct = Math.min(98, Math.max(4, Math.max(timePct, tickPct)));
         const coveredHours = (coveredSec / 3600).toFixed(1);
         const totalHours = (targetWindowSeconds / 3600).toFixed(isToday ? 1 : 0);
-
         setBacktestSyncProgress({
           isSyncing: true,
           symbol: targetSymbol,
           daysRequested: 1,
           batchesCompleted,
-          estimatedTotalBatches: dynamicEstimatedBatches,
-          ticksCollected: collectedCount,
+          estimatedTotalBatches: Math.max(batchesCompleted, initialEstimatedBatches),
+          ticksCollected: totalCollected,
           estimatedTotalTicks,
           percent: pct,
-          statusMessage: `${displayDate} · Batch ${batchesCompleted}/${dynamicEstimatedBatches} · ${collectedCount.toLocaleString()} ticks (${coveredHours}h / ${totalHours}h)`,
+          statusMessage: `${displayDate} · ${totalCollected.toLocaleString()} real ticks · ${speed.toLocaleString()}/s (${coveredHours}h / ${totalHours}h)`,
           error: null,
         });
+      };
 
-        if (earliestBatchEpoch <= dayStartEpoch) {
-          break;
+      let rangeEndToSplit = windowEndEpoch;
+      let tailAnchorChunks: Array<{ epochs: number[]; quotes: number[] }> = [];
+
+      if (isToday) {
+        const anchorData = await sendWithFallback(anchorWorker, {
+          symbol: targetSymbol,
+          end: 'latest',
+          count: limitInfo.maxTicksPerRequest,
+          start: Math.max(1, dayStartEpoch - 60),
+        });
+        batchesCompleted++;
+        const rawAnchor = parseAndCleanHistoryBatch(anchorData, dayStartEpoch, dayEndEpoch);
+        if (rawAnchor.epochs.length > 0) {
+          effectiveEndEpoch = Math.min(dayEndEpoch, rawAnchor.latestBatchEpoch);
+          tailAnchorChunks = [{ epochs: rawAnchor.epochs, quotes: rawAnchor.quotes }];
+          totalCollected += rawAnchor.epochs.length;
+          lowestCoveredEpoch = rawAnchor.epochs[0];
+          rangeEndToSplit = rawAnchor.epochs[0] - 1;
+          reportProgress(true);
         }
-
-        if (
-          addedInBatch === 0 &&
-          prevEarliestEpoch !== null &&
-          earliestBatchEpoch >= prevEarliestEpoch
-        ) {
-          stalledBatches++;
-          if (stalledBatches >= 2) {
-            archiveLimitReached = true;
-            break;
-          }
-        } else {
-          stalledBatches = 0;
-        }
-
-        prevEarliestEpoch = earliestBatchEpoch;
-        if (typeof currentEnd === 'number' && earliestBatchEpoch >= currentEnd) {
-          currentEnd = Math.floor(currentEnd) - 1;
-        } else {
-          currentEnd = Math.floor(earliestBatchEpoch) - 1;
-        }
-
-        await new Promise((r) => setTimeout(r, isDeepHistory ? 260 : 110));
       }
 
-      if (abortToken.aborted) return null;
+      if (rangeEndToSplit >= dayStartEpoch) {
+        const spanSec = rangeEndToSplit - dayStartEpoch + 1;
+        const estBatches = Math.ceil((spanSec / limitInfo.intervalSeconds) / limitInfo.maxTicksPerRequest);
+        const sliceCount = anchorWorker
+          ? estBatches >= 10
+            ? 6
+            : estBatches >= 4
+            ? 4
+            : estBatches >= 2
+            ? 2
+            : 1
+          : 1;
 
-      if (collectedCount === 0) {
+        const sliceSpan = Math.ceil(spanSec / sliceCount);
+        const slices: Array<{ segStart: number; segEnd: number }> = [];
+        for (let s = 0; s < sliceCount; s++) {
+          const segStart = dayStartEpoch + s * sliceSpan;
+          const segEnd = s === sliceCount - 1 ? rangeEndToSplit : Math.min(rangeEndToSplit, segStart + sliceSpan - 1);
+          if (segStart <= segEnd) slices.push({ segStart, segEnd });
+        }
+
+        const extraWorkers = await Promise.all(
+          slices.slice(1).map(() => createIsolatedHistorySocket(abortToken))
+        );
+        extraWorkers.forEach((w) => {
+          if (w) workersToClose.push(w);
+        });
+        const pool: Array<IsoWorker | null> = [anchorWorker, ...extraWorkers.filter((w): w is IsoWorker => Boolean(w))];
+        if (pool.length === 0) pool.push(null);
+
+        const sliceResults: Array<Array<{ epochs: number[]; quotes: number[] }>> = slices.map(() => []);
+        let nextSliceIdx = 0;
+
+        await Promise.all(
+          pool.map(async (initialWorker, workerIdx) => {
+            let activeWorker = initialWorker;
+            let requestedCount = limitInfo.maxTicksPerRequest;
+
+            while (!abortToken.aborted) {
+              const myIdx = nextSliceIdx++;
+              if (myIdx >= slices.length) break;
+              const { segStart, segEnd } = slices[myIdx];
+              const myChunks = sliceResults[myIdx];
+              let curEnd = segEnd;
+              let lowestAcc = Infinity;
+              let prevEarliest: number | null = null;
+              let stalled = 0;
+              let localCount = 0;
+
+              while (!abortToken.aborted && curEnd >= segStart && localCount < 100) {
+                let batchData: any = null;
+                let lastErr: any = null;
+                for (let attempt = 0; attempt < 6; attempt++) {
+                  if (abortToken.aborted) return;
+                  if (activeWorker && activeWorker.socket.readyState !== WebSocket.OPEN) {
+                    activeWorker.close();
+                    activeWorker = await createIsolatedHistorySocket(abortToken);
+                    if (activeWorker) workersToClose.push(activeWorker);
+                  }
+                  try {
+                    batchData = await sendWithFallback(activeWorker, {
+                      symbol: targetSymbol,
+                      end: curEnd,
+                      count: requestedCount,
+                      start: Math.max(1, segStart - 60),
+                    });
+                    lastErr = null;
+                    break;
+                  } catch (err: any) {
+                    lastErr = err;
+                    const code = String(err?.code || '');
+                    const msg = String(err?.message || '').toLowerCase();
+                    if (code === 'InputValidationFailed' || code === 'WrongResponse' || msg.includes('count') || msg.includes('limit')) {
+                      if (requestedCount > 2000) requestedCount = 2000;
+                      else if (requestedCount > 1000) requestedCount = 1000;
+                      else break;
+                      await new Promise((r) => setTimeout(r, 150));
+                    } else if (code === 'RateLimit') {
+                      await new Promise((r) => setTimeout(r, 600 * (attempt + 1) + workerIdx * 100));
+                    } else if (code === 'RequestTimeout') {
+                      if (requestedCount > 2000) requestedCount = 2000;
+                      await new Promise((r) => setTimeout(r, 450 * (attempt + 1)));
+                    } else {
+                      break;
+                    }
+                  }
+                }
+                if (lastErr) throw lastErr;
+                const cleaned = parseAndCleanHistoryBatch(batchData, segStart, Math.min(segEnd, lowestAcc - 1));
+                if (cleaned.rawCount === 0 || !Number.isFinite(cleaned.earliestBatchEpoch)) {
+                  archiveLimitReached = true;
+                  break;
+                }
+                if (cleaned.epochs.length > 0) {
+                  myChunks.push({ epochs: cleaned.epochs, quotes: cleaned.quotes });
+                  totalCollected += cleaned.epochs.length;
+                  if (cleaned.epochs[0] < lowestAcc) lowestAcc = cleaned.epochs[0];
+                  if (cleaned.epochs[0] < lowestCoveredEpoch) lowestCoveredEpoch = cleaned.epochs[0];
+                }
+                localCount++;
+                batchesCompleted++;
+                reportProgress(false);
+                if (cleaned.earliestBatchEpoch <= segStart) break;
+                if (cleaned.epochs.length === 0 && prevEarliest !== null && cleaned.earliestBatchEpoch >= prevEarliest) {
+                  stalled++;
+                  if (stalled >= 2) {
+                    archiveLimitReached = true;
+                    break;
+                  }
+                } else {
+                  stalled = 0;
+                }
+                prevEarliest = cleaned.earliestBatchEpoch;
+                curEnd = cleaned.earliestBatchEpoch >= curEnd ? Math.floor(curEnd) - 1 : Math.floor(cleaned.earliestBatchEpoch) - 1;
+              }
+            }
+          })
+        );
+
+        if (abortToken.aborted) return null;
+        for (let s = 0; s < sliceResults.length; s++) {
+          sliceArrays.push(sliceResults[s]);
+        }
+      }
+
+      if (tailAnchorChunks.length > 0) {
+        sliceArrays.push(tailAnchorChunks);
+      }
+
+      const merged = mergeSliceChunksDedup(sliceArrays);
+      if (merged.epochs.length === 0) {
         throw new Error(`Deriv returned no historical ticks for ${displayDate}. That date may be outside Deriv's archive retention for ${targetSymbol}.`);
       }
 
-      const epochs = new Array<number>(collectedCount);
-      const quotes = new Array<number>(collectedCount);
-      let writeIdx = 0;
-      for (let c = chunks.length - 1; c >= 0; c--) {
-        const chunk = chunks[c];
-        for (let i = 0; i < chunk.epochs.length; i++) {
-          epochs[writeIdx] = chunk.epochs[i];
-          quotes[writeIdx] = chunk.quotes[i];
-          writeIdx++;
-        }
-        chunks[c] = { epochs: [], quotes: [] };
-      }
-
-      const finalCoveredSeconds = epochs[epochs.length - 1] - epochs[0];
+      const elapsedSec = Math.max(0.1, (performance.now() - syncStartedAt) / 1000);
+      const finalCoveredSeconds = merged.epochs[merged.epochs.length - 1] - merged.epochs[0];
       const finalCoveredHours = (finalCoveredSeconds / 3600).toFixed(1);
       const coveredDays = Math.max(0.01, Number((finalCoveredSeconds / 86400).toFixed(3)));
       const hitArchiveCeiling =
@@ -3705,12 +4102,12 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         daysRequested: coveredDays,
         intervalSeconds: limitInfo.intervalSeconds,
         ticksPerDay: limitInfo.ticksPerDay,
-        tickCount: quotes.length,
-        startEpoch: epochs[0],
-        endEpoch: epochs[epochs.length - 1],
+        tickCount: merged.quotes.length,
+        startEpoch: merged.epochs[0],
+        endEpoch: merged.epochs[merged.epochs.length - 1],
         syncedAt: Date.now(),
-        epochs,
-        quotes,
+        epochs: merged.epochs,
+        quotes: merged.quotes,
         mode: 'date',
         requestedDate: dateIso,
         liveAddedTicks: 0,
@@ -3730,16 +4127,16 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         estimatedTotalTicks: pack.tickCount,
         percent: 100,
         statusMessage: hitArchiveCeiling
-          ? `Synced ${displayDate}: ${pack.tickCount.toLocaleString()} ticks (${finalCoveredHours}h — partial archive)`
-          : `Synced ${displayDate}: ${pack.tickCount.toLocaleString()} real ticks (${finalCoveredHours}h)`,
+          ? `Synced ${displayDate}: ${pack.tickCount.toLocaleString()} real ticks in ${elapsedSec.toFixed(1)}s (${finalCoveredHours}h — partial archive)`
+          : `Synced ${displayDate}: ${pack.tickCount.toLocaleString()} real ticks in ${elapsedSec.toFixed(1)}s (${finalCoveredHours}h)`,
         error: null,
       });
 
       toast({
         title: hitArchiveCeiling ? `${displayDate} Synced (Partial Archive)` : `${displayDate} Tick Pack Synced`,
         description: hitArchiveCeiling
-          ? `Deriv returned ${pack.tickCount.toLocaleString()} ticks (${finalCoveredHours}h) for ${displayDate} on ${pack.marketName}. All available history was saved.`
-          : `Collected ${pack.tickCount.toLocaleString()} real Deriv ticks for ${displayDate} (${finalCoveredHours}h) on ${pack.marketName}.`,
+          ? `Deriv returned ${pack.tickCount.toLocaleString()} real ticks (${finalCoveredHours}h) in ${elapsedSec.toFixed(1)}s for ${displayDate} on ${pack.marketName}. All available history was saved.`
+          : `Collected ${pack.tickCount.toLocaleString()} real Deriv ticks for ${displayDate} (${finalCoveredHours}h) in ${elapsedSec.toFixed(1)}s on ${pack.marketName}.`,
       });
 
       return pack;
@@ -3759,14 +4156,9 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       });
       return null;
     } finally {
-      if (usingDedicatedSocket && historySocket) {
-        try { historySocket.close(); } catch {}
-        if (backtestHistoryWsRef.current === historySocket) {
-          backtestHistoryWsRef.current = null;
-        }
-      }
+      workersToClose.forEach((w) => w.close());
     }
-  }, [markets, openDedicatedHistorySocket, sendBacktestHistoryOnSocket]);
+  }, [markets, createIsolatedHistorySocket, sendBacktestHistoryOnSocket]);
 
   // Dedicated v3 live tick stream for Backtest "Add to Live Stream" when primary socket isn't streaming that symbol
   const backtestPackSymbol = backtestPack?.symbol || null;
@@ -4444,6 +4836,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
                 tpHits: Math.max(0, Math.floor(Number(parsedPnl.tpHits) || 0)),
                 slHits: Math.max(0, Math.floor(Number(parsedPnl.slHits) || 0)),
                 maxConsecutive: Math.max(0, Math.floor(Number(parsedPnl.maxConsecutive) || 0)),
+                maxStreak: Math.max(0, Math.floor(Number(parsedPnl.maxStreak) || 0)),
                 targetAmount: typeof parsedPnl.targetAmount === 'string' ? parsedPnl.targetAmount : '',
                 resetDurationMinutes:
                   typeof parsedPnl.resetDurationMinutes === 'string' && parsedPnl.resetDurationMinutes

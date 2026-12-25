@@ -5,6 +5,7 @@ import {
   DEFAULT_RATIO_RECOVERY_STATE,
   type RatioRecoveryState,
   calcAutoMartingaleLoss,
+  calcRecoveryStake,
   getAutoMartingaleNextStake,
   getRatioRecoveryNextStake,
   stepRatioRecoveryState,
@@ -517,6 +518,9 @@ export function stepBacktestRunner(
           consecutivesToSwitch: Math.max(1, config.ratioConsecutivesToSwitch || 3),
           stepRecovery: Math.max(1, config.ratioStepRecovery || 3),
         });
+        if (ratioRecoveryState.mode === 0 && ratioRecoveryState.defaultStageLoss === 0) {
+          martingaleLevel = 0;
+        }
       }
 
       // Maximum limit check (Consecutive Losses mode — unified across all strategies)
@@ -830,13 +834,17 @@ function calcAutoMtgLossFromAscending(
     const t = settledTradesAsc[i];
     if (t.isVirtual) continue;
     if (t.status === 'lost') {
-      totalLoss += Math.abs(t.profit || t.stake);
+      const lossAmt =
+        t.profit !== undefined && Number.isFinite(t.profit) && t.profit < 0
+          ? Math.abs(t.profit)
+          : Math.abs(Number(t.stake) || 0);
+      totalLoss += lossAmt;
       counted++;
     } else if (t.status === 'won') {
       break;
     }
   }
-  return totalLoss;
+  return Math.round((totalLoss + Number.EPSILON) * 10000) / 10000;
 }
 
 /**
@@ -1117,6 +1125,9 @@ export async function runFullBacktestAnalysisAsync(params: {
             consecutivesToSwitch: ratioSwitch,
             stepRecovery: ratioStep,
           });
+          if (ratioRecoveryState.mode === 0 && ratioRecoveryState.defaultStageLoss === 0) {
+            martingaleLevel = 0;
+          }
         }
 
         const activeMaxMode = config.maxLimitMode ?? 'consecutive';
@@ -1246,11 +1257,7 @@ export async function runFullBacktestAnalysisAsync(params: {
           } else if (martingaleLevel > 0) {
             if (config.recoveryMode === 'auto_martingale') {
               const accumLoss = calcAutoMtgLossFromAscending(settledAsc, martingaleLevel);
-              const safeRatio = Math.max(0.05, Number.isFinite(ratio) ? ratio : 0.95);
-              nextStake =
-                accumLoss > 0
-                  ? Math.max(0.35, Math.round(((accumLoss + baseStake * 0.15) / safeRatio + Number.EPSILON) * 100) / 100)
-                  : baseStake;
+              nextStake = accumLoss > 0.005 ? calcRecoveryStake(accumLoss, ratio) : baseStake;
             } else {
               nextStake = round2(baseStake * Math.pow(mtgMult, martingaleLevel));
             }

@@ -169,12 +169,20 @@ function buildDexSignalArray(params: {
   const posTables: Int32Array[] = [];
   const negTables: Int32Array[] = [];
   const totTables: Int32Array[] = [];
+  const firstPosTables: Int32Array[] = [];
+  const keyAtPosTables: Int16Array[] = [];
   for (let lIdx = 0; lIdx < lenCount; lIdx++) {
     const len = safeMinLen + lIdx;
     const slots = 1 << len;
     posTables.push(new Int32Array(slots));
     negTables.push(new Int32Array(slots));
     totTables.push(new Int32Array(slots));
+    const fp = new Int32Array(slots);
+    fp.fill(-1);
+    firstPosTables.push(fp);
+    const kp = new Int16Array(totalTicks);
+    kp.fill(-1);
+    keyAtPosTables.push(kp);
   }
 
   const extractKey = (start: number, len: number): number => {
@@ -193,10 +201,13 @@ function buildDexSignalArray(params: {
       const posArr = posTables[lIdx];
       const negArr = negTables[lIdx];
       const totArr = totTables[lIdx];
+      const firstPosArr = firstPosTables[lIdx];
+      const keyAtPos = keyAtPosTables[lIdx];
 
       const pIn = endIdx - len - 4;
       if (pIn >= 0) {
         const kIn = extractKey(pIn, len);
+        keyAtPos[pIn] = kIn;
         const nextBase = pIn + len;
         if (isEvenOdd) {
           const p = symBits[nextBase] + symBits[nextBase + 1] + symBits[nextBase + 2];
@@ -216,6 +227,9 @@ function buildDexSignalArray(params: {
           if (d3 < underBarrier) n++;
           posArr[kIn] += p;
           negArr[kIn] += n;
+        }
+        if (totArr[kIn] === 0) {
+          firstPosArr[kIn] = pIn;
         }
         totArr[kIn] += 3;
       }
@@ -244,12 +258,26 @@ function buildDexSignalArray(params: {
           negArr[kOut] -= n;
         }
         totArr[kOut] -= 3;
+        if (totArr[kOut] <= 0) {
+          firstPosArr[kOut] = -1;
+        } else if (firstPosArr[kOut] === pOut) {
+          const maxSearchPos = endIdx - len - 4;
+          let nextFirst = -1;
+          for (let scanPos = pOut + 1; scanPos <= maxSearchPos; scanPos++) {
+            if (keyAtPos[scanPos] === kOut) {
+              nextFirst = scanPos;
+              break;
+            }
+          }
+          firstPosArr[kOut] = nextFirst;
+        }
       }
     }
 
     let bestConf = -1;
     let bestLen = 0;
     let bestKey = 0;
+    let bestFirstPos = totalTicks;
     let bestIsPos = true;
 
     for (let lIdx = 0; lIdx < lenCount; lIdx++) {
@@ -258,18 +286,26 @@ function buildDexSignalArray(params: {
       const totArr = totTables[lIdx];
       const posArr = posTables[lIdx];
       const negArr = negTables[lIdx];
+      const firstPosArr = firstPosTables[lIdx];
       const slots = totArr.length;
       for (let k = 0; k < slots; k++) {
         const tot = totArr[k];
         if (tot < 6) continue;
-        const pos = posArr[k];
-        const neg = negArr[k];
-        const conf = (pos >= neg ? pos : neg) / tot;
-        if (conf > bestConf) {
+        const posProb = (posArr[k] / tot) * 100;
+        const negProb = (negArr[k] / tot) * 100;
+        const isPos = posProb >= negProb;
+        const conf = isPos ? posProb : negProb;
+        const fPos = firstPosArr[k];
+        if (
+          conf > bestConf ||
+          (conf === bestConf &&
+            (len < bestLen || (len === bestLen && fPos < bestFirstPos)))
+        ) {
           bestConf = conf;
           bestLen = len;
           bestKey = k;
-          bestIsPos = pos >= neg;
+          bestFirstPos = fPos;
+          bestIsPos = isPos;
         }
       }
     }
@@ -649,16 +685,24 @@ function simulateFastOnSignals(params: {
           }
         }
 
-        // Fresh-cycle reset when Max Consecutive limit is reached in Reset mode
+        // Fresh-cycle reset or stop when Max Consecutive limit is reached
         const activeMaxMode = config.maxLimitMode ?? 'consecutive';
         let hitMaxMtgReset = false;
         if (
           activeMaxMode === 'consecutive' &&
           !won &&
           config.maxMartingale > 0 &&
-          config.maxMartingaleAction === 'reset' &&
           martingaleLevel >= config.maxMartingale
         ) {
+          if (config.maxMartingaleAction === 'stop') {
+            if (!primarySnapshotCaptured) {
+              capturePrimary('stopped_max_mtg', false);
+              return primaryOut!;
+            }
+            fullPackSlHits += 1;
+            fullPackNetPnl = round2(fullPackNetPnl + netPnl);
+            break;
+          }
           hitMaxMtgReset = true;
           resetCount += 1;
           martingaleLevel = 0;
@@ -799,11 +843,19 @@ function simulateFastOnSignals(params: {
         if (
           !nextTradeIsVirtual &&
           (config.maxLimitMode ?? 'consecutive') === 'stake' &&
-          config.maxMartingaleAction === 'reset' &&
           stakeLimit > 0 &&
           nextStake > stakeLimit &&
           nextStake > baseStake
         ) {
+          if (config.maxMartingaleAction === 'stop') {
+            if (!primarySnapshotCaptured) {
+              capturePrimary('stopped_max_mtg', false);
+              return primaryOut!;
+            }
+            fullPackSlHits += 1;
+            fullPackNetPnl = round2(fullPackNetPnl + netPnl);
+            break;
+          }
           resetCount += 1;
           martingaleLevel = 0;
           autoMtgAccumLoss = 0;
@@ -821,8 +873,13 @@ function simulateFastOnSignals(params: {
           tradeIsHunter = false;
         }
 
+        const enforceStakeLimit = (constraints.maxLimitMode ?? 'consecutive') === 'stake';
         if (!primarySnapshotCaptured && !nextTradeIsVirtual) {
-          if (constraints.maxStakeAllowed > 0 && nextStake > constraints.maxStakeAllowed) {
+          if (
+            enforceStakeLimit &&
+            constraints.maxStakeAllowed > 0 &&
+            nextStake > constraints.maxStakeAllowed
+          ) {
             maxStake = Math.max(maxStake, nextStake);
             capturePrimary('running', false);
             return primaryOut!;
@@ -1676,7 +1733,11 @@ export async function optimizeBacktestStrategyAsync(params: {
       stats.discardedMaxMartingale += 1;
       return { passedPrimary: false, passedFullPack: false, score: -Infinity };
     }
-    if (constraints.maxStakeAllowed > 0 && out.maxStake > constraints.maxStakeAllowed) {
+    if (
+      limitMode === 'stake' &&
+      constraints.maxStakeAllowed > 0 &&
+      out.maxStake > constraints.maxStakeAllowed
+    ) {
       stats.discardedMaxStake += 1;
       return { passedPrimary: false, passedFullPack: false, score: -Infinity };
     }
@@ -1696,7 +1757,9 @@ export async function optimizeBacktestStrategyAsync(params: {
         (limitMode === 'consecutive' &&
           constraints.maxMartingaleAllowed > 0 &&
           out.fullPackPeakConsec > constraints.maxMartingaleAllowed) ||
-        (constraints.maxStakeAllowed > 0 && out.fullPackPeakStake > constraints.maxStakeAllowed));
+        (limitMode === 'stake' &&
+          constraints.maxStakeAllowed > 0 &&
+          out.fullPackPeakStake > constraints.maxStakeAllowed));
 
     if (fullPackBreach) {
       stats.discardedFullPackSl += 1;
@@ -1981,7 +2044,9 @@ export async function optimizeBacktestStrategyAsync(params: {
       constraints.maxMartingaleAllowed > 0 &&
       st.maxConsecutiveLosses > constraints.maxMartingaleAllowed;
     const exactBreachedStake =
-      constraints.maxStakeAllowed > 0 && st.maxStake > constraints.maxStakeAllowed;
+      limitMode === 'stake' &&
+      constraints.maxStakeAllowed > 0 &&
+      st.maxStake > constraints.maxStakeAllowed;
     const exactPnlToCheck = constraints.takeProfit > 0 ? entry.out.fullPackNetPnl : st.netPnl;
     const exactBreachedProfitRange = hasProfitRange && !isWithinProfitRange(exactPnlToCheck);
 
@@ -2008,7 +2073,31 @@ export async function optimizeBacktestStrategyAsync(params: {
         (limitMode !== 'consecutive' ||
           constraints.maxMartingaleAllowed <= 0 ||
           entry.out.fullPackPeakConsec <= constraints.maxMartingaleAllowed) &&
-        (constraints.maxStakeAllowed <= 0 || entry.out.fullPackPeakStake <= constraints.maxStakeAllowed));
+        (limitMode !== 'stake' ||
+          constraints.maxStakeAllowed <= 0 ||
+          entry.out.fullPackPeakStake <= constraints.maxStakeAllowed));
+
+    // Compute exact drawdown and peak martingale level directly from verified trades ledger
+    let exactRunningPnl = 0;
+    let exactPeakPnl = 0;
+    let exactMaxDrawdown = 0;
+    let exactPeakMtgLevel = 0;
+    let exactLossStreak = 0;
+    for (let tIdx = st.trades.length - 1; tIdx >= 0; tIdx--) {
+      const tr = st.trades[tIdx];
+      if (!tr || tr.isVirtual || tr.status === 'open') continue;
+      if (tr.martingaleLevel > exactPeakMtgLevel) exactPeakMtgLevel = tr.martingaleLevel;
+      if (tr.status === 'lost') {
+        exactLossStreak += 1;
+        if (exactLossStreak > exactPeakMtgLevel) exactPeakMtgLevel = exactLossStreak;
+      } else if (tr.status === 'won') {
+        exactLossStreak = 0;
+      }
+      exactRunningPnl = round2(exactRunningPnl + tr.profit);
+      if (exactRunningPnl > exactPeakPnl) exactPeakPnl = exactRunningPnl;
+      const dd = round2(exactPeakPnl - exactRunningPnl);
+      if (dd > exactMaxDrawdown) exactMaxDrawdown = dd;
+    }
 
     verifiedResults.push({
       rank: verifiedResults.length + 1,
@@ -2032,8 +2121,8 @@ export async function optimizeBacktestStrategyAsync(params: {
         ((entry.cfg.maxLimitMode ?? 'consecutive') === 'stake'
           ? (entry.cfg.maxStakeLimit ?? 0) > 0
           : entry.cfg.maxMartingale > 0),
-      peakMartingaleLevel: entry.out.peakMartingaleLevel,
-      maxDrawdown: entry.out.maxDrawdown,
+      peakMartingaleLevel: Math.max(exactPeakMtgLevel, st.maxConsecutiveLosses),
+      maxDrawdown: exactMaxDrawdown,
       status: st.status,
       fullPackSessionsPassed: entry.out.fullPackSessionsPassed,
       fullPackSlHits: entry.out.fullPackSlHits,

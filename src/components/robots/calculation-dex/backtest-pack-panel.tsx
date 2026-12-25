@@ -33,6 +33,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { useDeriv } from '@/components/deriv-provider';
+import { useToast } from '@/hooks/use-toast';
 import { getDerivVolatilityLimits } from '@/lib/backtest-pack';
 import {
   BACKTEST_STRATEGIES,
@@ -115,11 +116,17 @@ function formatTradeType(type: string, barrier?: number): string {
 export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps) {
   const {
     selectedSymbol,
+    setSelectedSymbol,
     markets,
     authState,
+    setStrategyType,
     strategyParams,
+    setStrategyParams,
     executionSettings,
+    setExecutionSettings,
     isHunterEnabled,
+    setIsHunterEnabled,
+    setActiveRobotId,
     getContractYield,
     backtestPack,
     backtestSyncProgress,
@@ -132,6 +139,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
     clearBacktestPack,
     applyBacktestPatternsToDex,
   } = useDeriv();
+  const { toast } = useToast();
 
   const activeMarket = markets.find((m) => m.symbol === selectedSymbol);
   const limitInfo = useMemo(
@@ -250,6 +258,11 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
   const [optConstraints, setOptConstraints] = useState<OptimizationConstraints>(() => {
     const initialCfg = buildConfigFromLive();
     const rawMaxMtg = parseInt(executionSettings.maxMartingale || '5', 10);
+    const rawStakeLimit = initialCfg.maxStakeLimit ?? 0;
+    const safeStakeLimit =
+      rawStakeLimit > 0 && rawStakeLimit >= initialCfg.stake
+        ? rawStakeLimit
+        : Math.max(5, Math.round(initialCfg.stake * 4 * 100) / 100);
     return {
       strategy: initialCfg.strategy,
       initialBalance: initialCfg.initialBalance,
@@ -257,7 +270,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
       takeProfit: 0, // 0 = run full tick pack to compare true Final PnL across every configuration
       stopLoss: initialCfg.stopLoss > 0 ? initialCfg.stopLoss : 50,
       maxMartingaleAllowed: Number.isFinite(rawMaxMtg) && rawMaxMtg >= 1 ? rawMaxMtg : 5,
-      maxStakeAllowed: initialCfg.maxStakeLimit ?? 0,
+      maxStakeAllowed: safeStakeLimit,
       maxLimitMode: initialCfg.maxLimitMode ?? 'consecutive',
       resetMode: 'both',
       profitRangeMin: 0,
@@ -275,6 +288,16 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
   const [optProgress, setOptProgress] = useState<OptimizationProgress | null>(null);
   const [optSummary, setOptSummary] = useState<OptimizationSummary | null>(null);
   const cancelOptRef = useRef(false);
+  const [appliedLiveTag, setAppliedLiveTag] = useState<string | null>(null);
+  const appliedLiveTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (appliedLiveTimerRef.current !== null) {
+        window.clearTimeout(appliedLiveTimerRef.current);
+      }
+    };
+  }, []);
 
   // Refs allow smooth speed/strategy adjustments mid-replay without dropping ticks
   const configRef = useRef(config);
@@ -578,32 +601,177 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
     []
   );
 
+  const applyConfigToLiveMarket = useCallback(
+    (c: BacktestConfig, tagKey: string, summaryLabel: string) => {
+      const robotMap: Record<
+        BacktestStrategyId,
+        'calculation_dex' | 'continuity' | 'ai_trade' | 'over_under_magic' | 'digit_match'
+      > = {
+        dex_even_odd: 'calculation_dex',
+        dex_over_under: 'calculation_dex',
+        continuity: 'continuity',
+        ai_trade: 'ai_trade',
+        over_under_dominance: 'over_under_magic',
+        digit_match: 'digit_match',
+      };
+
+      const strategyTypeMap: Record<
+        BacktestStrategyId,
+        'even_odd' | 'over_under' | 'digit_match'
+      > = {
+        dex_even_odd: 'even_odd',
+        dex_over_under: 'over_under',
+        continuity: 'even_odd',
+        ai_trade: c.aiScannerMode === 'even_odd' ? 'even_odd' : 'over_under',
+        over_under_dominance: 'over_under',
+        digit_match: 'digit_match',
+      };
+
+      const targetSymbol = backtestPack?.symbol || selectedSymbol;
+      if (backtestPack?.symbol && backtestPack.symbol !== selectedSymbol) {
+        setSelectedSymbol(backtestPack.symbol);
+      }
+
+      setActiveRobotId(robotMap[c.strategy]);
+      setStrategyType(strategyTypeMap[c.strategy]);
+      setStrategyParams({
+        dexAnalysisMode: c.strategy === 'dex_over_under' ? 'over_under' : 'even_odd',
+        dexTickCount: String(c.dexTickCount),
+        dexPatternMinLen: String(c.dexPatternMinLen),
+        dexPatternMaxLen: String(c.dexPatternMaxLen),
+        dexBarrier: String(c.barrier),
+        dexTargetStreak: String(c.streakTarget),
+        aiScannerMode: c.aiScannerMode,
+        aiMissingDigitsCount: String(c.aiMissingDigitsCount),
+        overBarrier: String(c.barrier),
+        underBarrier: String(c.underBarrier),
+        matchDigit: String(c.matchDigit),
+        ...(c.strategy === 'continuity'
+          ? { continuityContract: 'even_odd' as const, continuityStrategy: 'continuous' as const }
+          : {}),
+        ...(c.strategy === 'over_under_dominance'
+          ? { magicMultiMarketEnabled: false }
+          : {}),
+        ...(c.strategy === 'digit_match'
+          ? {
+              matchStrategy: 'input' as const,
+              matchEntryDigits: String(c.matchDigit),
+              matchDigitsToTrade: String(c.matchDigit),
+              matchEntryCount: '1',
+            }
+          : {}),
+      });
+      setExecutionSettings({
+        stake: String(c.stake),
+        ticks: '1',
+        takeProfit: c.takeProfit > 0 ? String(c.takeProfit) : '0',
+        stopLoss: c.stopLoss > 0 ? String(c.stopLoss) : '0',
+        martingale: String(c.martingaleMultiplier),
+        maxLimitMode: c.maxLimitMode ?? 'consecutive',
+        maxMartingale: String(c.maxMartingale),
+        maxStakeLimit: String(c.maxStakeLimit ?? 0),
+        maxMartingaleAction: c.maxMartingaleAction,
+        isAutoMartingaleEnabled: c.recoveryMode === 'auto_martingale',
+        isRatioRecoveryEnabled: c.recoveryMode === 'ratio_recovery',
+        ratioConsecutivesToSwitch: String(c.ratioConsecutivesToSwitch),
+        ratioStepRecovery: String(c.ratioStepRecovery),
+        isLossHookEnabled: c.isLossHookEnabled,
+        lossHook: String(c.lossHookThreshold),
+        isVirtualShiftsEnabled: c.isVirtualShiftsEnabled && !c.isLossHookEnabled,
+        virtualShifts: String(c.virtualShiftsThreshold),
+        isHunterCountEnabled: c.isHunterCountEnabled,
+        hunterCount: String(c.hunterCountLimit),
+        tickSample: String(c.aiTickSample),
+        consecutiveCount: String(c.streakTarget),
+      });
+      setIsHunterEnabled(c.isHunterEnabled);
+
+      setAppliedLiveTag(tagKey);
+      if (appliedLiveTimerRef.current !== null) {
+        window.clearTimeout(appliedLiveTimerRef.current);
+      }
+      appliedLiveTimerRef.current = window.setTimeout(() => {
+        setAppliedLiveTag((prev) => (prev === tagKey ? null : prev));
+      }, 3000);
+
+      toast({
+        title: 'Applied to Live Market',
+        description: `${targetSymbol} live environment updated (${summaryLabel}). Backtest settings remain unchanged.`,
+      });
+    },
+    [
+      backtestPack?.symbol,
+      selectedSymbol,
+      setSelectedSymbol,
+      setActiveRobotId,
+      setStrategyType,
+      setStrategyParams,
+      setExecutionSettings,
+      setIsHunterEnabled,
+      toast,
+    ]
+  );
+
+  const handleApplyOptimizedToLive = useCallback(
+    (result: OptimizedCandidateResult) => {
+      const tagKey = `opt-${result.rank}-${result.summary}`;
+      applyConfigToLiveMarket(result.config, tagKey, result.summary);
+    },
+    [applyConfigToLiveMarket]
+  );
+
+  const handleApplyBacktestToLive = useCallback(() => {
+    const c = configRef.current;
+    const stratLabel =
+      BACKTEST_STRATEGIES.find((s) => s.id === c.strategy)?.label ?? c.strategy;
+    const recoveryLabel =
+      c.recoveryMode === 'ratio_recovery'
+        ? `Ratio ${c.ratioConsecutivesToSwitch}/${c.ratioStepRecovery}`
+        : c.recoveryMode === 'auto_martingale'
+          ? 'Auto MTG'
+          : `MTG x${c.martingaleMultiplier}`;
+    applyConfigToLiveMarket(
+      c,
+      'manual-backtest',
+      `${stratLabel} · $${c.stake.toFixed(2)} · ${recoveryLabel}`
+    );
+  }, [applyConfigToLiveMarket]);
+
   const handleCopyRiskToOptimizer = useCallback(() => {
-    setOptConstraints((prev) => ({
-      ...prev,
-      strategy: config.strategy,
-      initialBalance: config.initialBalance,
-      stake: config.stake,
-      takeProfit: 0,
-      stopLoss: config.stopLoss,
-      maxLimitMode: config.maxLimitMode ?? 'consecutive',
-      maxMartingaleAllowed: config.maxMartingale > 0 ? config.maxMartingale : prev.maxMartingaleAllowed,
-      maxStakeAllowed:
-        (config.maxLimitMode ?? 'consecutive') === 'stake' && (config.maxStakeLimit ?? 0) > 0
+    setOptConstraints((prev) => {
+      const nextMode = config.maxLimitMode ?? 'consecutive';
+      const copiedStakeLimit =
+        nextMode === 'stake' && (config.maxStakeLimit ?? 0) > 0
           ? config.maxStakeLimit ?? 0
-          : prev.maxStakeAllowed,
-      resetMode:
-        ((config.maxLimitMode ?? 'consecutive') === 'stake'
-          ? (config.maxStakeLimit ?? 0) > 0
-          : config.maxMartingale > 0)
-          ? config.maxMartingaleAction === 'reset'
-            ? 'reset'
-            : 'off'
-          : prev.resetMode ?? 'both',
-      aiScannerMode: config.aiScannerMode,
-      aiOverBarrier: config.barrier,
-      aiUnderBarrier: config.underBarrier,
-    }));
+          : prev.maxStakeAllowed;
+      const safeMaxStake =
+        copiedStakeLimit > 0 && copiedStakeLimit < config.stake
+          ? Math.max(5, Math.round(config.stake * 4 * 100) / 100)
+          : copiedStakeLimit;
+      return {
+        ...prev,
+        strategy: config.strategy,
+        initialBalance: config.initialBalance,
+        stake: config.stake,
+        takeProfit: 0,
+        stopLoss: config.stopLoss,
+        maxLimitMode: nextMode,
+        maxMartingaleAllowed:
+          config.maxMartingale > 0 ? config.maxMartingale : prev.maxMartingaleAllowed,
+        maxStakeAllowed: safeMaxStake,
+        resetMode:
+          (nextMode === 'stake'
+            ? (config.maxStakeLimit ?? 0) > 0
+            : config.maxMartingale > 0)
+            ? config.maxMartingaleAction === 'reset'
+              ? 'reset'
+              : 'off'
+            : prev.resetMode ?? 'both',
+        aiScannerMode: config.aiScannerMode,
+        aiOverBarrier: config.barrier,
+        aiUnderBarrier: config.underBarrier,
+      };
+    });
   }, [config]);
 
   const updateConfig = useCallback(<K extends keyof BacktestConfig>(key: K, value: BacktestConfig[K]) => {
@@ -1267,10 +1435,20 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                             disabled={isOptimizing}
                             value={optConstraints.maxLimitMode ?? 'consecutive'}
                             onValueChange={(v) =>
-                              setOptConstraints((prev) => ({
-                                ...prev,
-                                maxLimitMode: v as 'consecutive' | 'stake',
-                              }))
+                              setOptConstraints((prev) => {
+                                const nextMode = v as 'consecutive' | 'stake';
+                                const needsBump =
+                                  nextMode === 'stake' &&
+                                  prev.maxStakeAllowed > 0 &&
+                                  prev.maxStakeAllowed < prev.stake;
+                                return {
+                                  ...prev,
+                                  maxLimitMode: nextMode,
+                                  maxStakeAllowed: needsBump
+                                    ? Math.round(prev.stake * 4 * 100) / 100
+                                    : prev.maxStakeAllowed,
+                                };
+                              })
                             }
                           >
                             <SelectTrigger className="h-9 w-[160px] shrink-0 text-xs font-semibold bg-card border-amber-500/30">
@@ -1349,6 +1527,13 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                             </SelectContent>
                           </Select>
                         </div>
+                        {(optConstraints.maxLimitMode ?? 'consecutive') === 'stake' &&
+                          optConstraints.maxStakeAllowed > 0 &&
+                          optConstraints.maxStakeAllowed < optConstraints.stake && (
+                            <p className="text-[11px] text-amber-400 font-medium pt-0.5">
+                              Max Stake (${optConstraints.maxStakeAllowed.toFixed(2)}) is below Base Stake (${optConstraints.stake.toFixed(2)}) — raise Max Stake or lower Stake to allow trades.
+                            </p>
+                          )}
                       </div>
 
                       <div className="space-y-1 lg:col-span-5">
@@ -1948,6 +2133,31 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                                 >
                                   <Play className="w-3.5 h-3.5 mr-1.5" />
                                   Apply for Live Replay
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => handleApplyOptimizedToLive(res)}
+                                  title="Send this setup directly to Live Market without changing your Backtest settings"
+                                  className={cn(
+                                    'h-8 px-3.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors',
+                                    appliedLiveTag === `opt-${res.rank}-${res.summary}`
+                                      ? 'border-green-500/60 bg-green-500/20 text-green-300 hover:bg-green-500/25'
+                                      : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 hover:text-emerald-200'
+                                  )}
+                                >
+                                  {appliedLiveTag === `opt-${res.rank}-${res.summary}` ? (
+                                    <>
+                                      <CheckCircle2 className="w-3.5 h-3.5 mr-1.5" />
+                                      Applied to Live
+                                    </>
+                                  ) : (
+                                    <>
+                                      <ShieldCheck className="w-3.5 h-3.5 mr-1.5" />
+                                      Apply to Live Market
+                                    </>
+                                  )}
                                 </Button>
                               </div>
                             </div>
@@ -2623,19 +2833,42 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
 
                   {/* Strategy Selection & Parameters */}
                   <div className="rounded-xl border border-white/10 bg-background/70 p-4 space-y-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <Label className="text-xs font-semibold text-foreground">
                           Strategy Engine
                         </Label>
                         <button
                           type="button"
                           onClick={handleSyncFromLive}
-                          title="Copy current Live trade parameters, barriers, risk & Hunter settings into Backtest"
+                          title="Pull current Live trade parameters, barriers, risk & Hunter settings into Backtest"
                           className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold rounded border border-white/10 bg-card hover:bg-white/5 text-muted-foreground hover:text-foreground whitespace-nowrap shrink-0 transition-colors"
                         >
                           <RefreshCw className="w-2.5 h-2.5" />
-                          Sync Live
+                          Sync from Live
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleApplyBacktestToLive}
+                          title="Apply these manual Backtest strategy & risk settings directly to Live Market"
+                          className={cn(
+                            'inline-flex items-center gap-1 px-2.5 py-0.5 text-[10px] font-bold rounded border whitespace-nowrap shrink-0 transition-colors',
+                            appliedLiveTag === 'manual-backtest'
+                              ? 'border-green-500/60 bg-green-500/20 text-green-300'
+                              : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                          )}
+                        >
+                          {appliedLiveTag === 'manual-backtest' ? (
+                            <>
+                              <CheckCircle2 className="w-2.5 h-2.5" />
+                              Applied to Live
+                            </>
+                          ) : (
+                            <>
+                              <ShieldCheck className="w-2.5 h-2.5" />
+                              Apply to Live Market
+                            </>
+                          )}
                         </button>
                       </div>
                       <span className="text-[11px] font-code tabular-nums text-green-400 font-semibold">
@@ -2876,9 +3109,34 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
 
                   {/* Risk, Recovery & Execution Controls */}
                   <div className="rounded-xl border border-white/10 bg-background/70 p-4 space-y-3">
-                    <span className="text-xs font-semibold text-foreground block">
-                      Risk &amp; Recovery Settings
-                    </span>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-foreground">
+                        Risk &amp; Recovery Settings
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleApplyBacktestToLive}
+                        title="Push your manual Backtest setup directly to Live Market"
+                        className={cn(
+                          'inline-flex items-center gap-1 px-2.5 py-1 text-[10px] font-bold rounded border whitespace-nowrap shrink-0 transition-colors',
+                          appliedLiveTag === 'manual-backtest'
+                            ? 'border-green-500/60 bg-green-500/20 text-green-300'
+                            : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                        )}
+                      >
+                        {appliedLiveTag === 'manual-backtest' ? (
+                          <>
+                            <CheckCircle2 className="w-3 h-3" />
+                            Applied to Live
+                          </>
+                        ) : (
+                          <>
+                            <ShieldCheck className="w-3 h-3" />
+                            Apply to Live Market
+                          </>
+                        )}
+                      </button>
+                    </div>
 
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                       <div className="space-y-1">

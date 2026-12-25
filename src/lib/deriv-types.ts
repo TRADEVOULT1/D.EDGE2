@@ -219,6 +219,7 @@ export interface TotalPnlState {
   tpHits: number;
   slHits: number;
   maxConsecutive: number;
+  maxStreak: number;
   targetAmount: string;
   resetDurationMinutes: string;
   resetEndsAt: number | null;
