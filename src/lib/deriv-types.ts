@@ -150,6 +150,8 @@ export type ExecutionSettings = {
   stopLoss: string;
   maxMartingale: string;
   maxMartingaleAction?: 'reset' | 'stop';
+  maxLimitMode?: 'consecutive' | 'stake';
+  maxStakeLimit?: string;
   virtualHook: string;
   lossHook: string;
   isVirtualHookEnabled: boolean;

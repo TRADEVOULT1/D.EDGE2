@@ -53,6 +53,7 @@ import {
   type OptimizationSummary,
   type OptimizedCandidateResult,
   type OptimizerAiMode,
+  type OptimizerResetMode,
   optimizeBacktestStrategyAsync,
 } from '@/lib/backtest-optimizer';
 import { getMarketPrecision } from '@/lib/simulation-engine';
@@ -194,6 +195,8 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
         martingaleMultiplier: Number.isFinite(mtgParsed) && mtgParsed >= 1 ? mtgParsed : 2.1,
         maxMartingale: parseIntClamped(executionSettings.maxMartingale, 0, 0, 50),
         maxMartingaleAction: executionSettings.maxMartingaleAction || 'reset',
+        maxLimitMode: executionSettings.maxLimitMode ?? 'consecutive',
+        maxStakeLimit: Math.max(0, parseFloat(executionSettings.maxStakeLimit || '0') || 0),
         isHunterEnabled: Boolean(isHunterEnabled),
         isHunterCountEnabled: Boolean(executionSettings.isHunterCountEnabled),
         hunterCountLimit: parseIntClamped(executionSettings.hunterCount, 3, 1, 20),
@@ -254,7 +257,11 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
       takeProfit: 0, // 0 = run full tick pack to compare true Final PnL across every configuration
       stopLoss: initialCfg.stopLoss > 0 ? initialCfg.stopLoss : 50,
       maxMartingaleAllowed: Number.isFinite(rawMaxMtg) && rawMaxMtg >= 1 ? rawMaxMtg : 5,
-      maxStakeAllowed: 0,
+      maxStakeAllowed: initialCfg.maxStakeLimit ?? 0,
+      maxLimitMode: initialCfg.maxLimitMode ?? 'consecutive',
+      resetMode: 'both',
+      profitRangeMin: 0,
+      profitRangeMax: 0,
       aiScannerMode: initialCfg.aiScannerMode || 'over_under',
       aiOverBarrier: initialCfg.barrier,
       aiUnderBarrier: initialCfg.underBarrier,
@@ -579,7 +586,20 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
       stake: config.stake,
       takeProfit: 0,
       stopLoss: config.stopLoss,
+      maxLimitMode: config.maxLimitMode ?? 'consecutive',
       maxMartingaleAllowed: config.maxMartingale > 0 ? config.maxMartingale : prev.maxMartingaleAllowed,
+      maxStakeAllowed:
+        (config.maxLimitMode ?? 'consecutive') === 'stake' && (config.maxStakeLimit ?? 0) > 0
+          ? config.maxStakeLimit ?? 0
+          : prev.maxStakeAllowed,
+      resetMode:
+        ((config.maxLimitMode ?? 'consecutive') === 'stake'
+          ? (config.maxStakeLimit ?? 0) > 0
+          : config.maxMartingale > 0)
+          ? config.maxMartingaleAction === 'reset'
+            ? 'reset'
+            : 'off'
+          : prev.resetMode ?? 'both',
       aiScannerMode: config.aiScannerMode,
       aiOverBarrier: config.barrier,
       aiUnderBarrier: config.underBarrier,
@@ -1115,7 +1135,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                           Strategy Risk &amp; Parameter Optimizer
                         </h3>
                         <p className="text-xs text-muted-foreground mt-0.5 leading-relaxed">
-                          Enter your startup capital, base stake, stop loss, and max consecutive losses. Every configuration steps +1 through the parameter range across <span className="text-foreground font-semibold">Standard Martingale</span>, <span className="text-foreground font-semibold">Auto Martingale</span>, and <span className="text-foreground font-semibold">Ratio Recovery</span> combined with Virtual Hook, Virtual Shifts, and Hunter Protocol — showing true Final PnL, Max Stake, and Max Consecutives across the full tick pack.
+                          Enter your startup capital, base stake, stop loss, max consecutive losses, Reset Mode, and optional Profit Range. Every configuration steps +1 across <span className="text-foreground font-semibold">Standard Martingale</span>, <span className="text-foreground font-semibold">Auto Martingale</span>, and <span className="text-foreground font-semibold">Ratio Recovery</span> combined with Virtual Hook, Virtual Shifts, and Hunter Protocol — testing both no-reset and fresh-cycle reset at your limit, and discarding setups outside your Profit Range or risk limits.
                         </p>
                       </div>
                       <button
@@ -1129,7 +1149,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                       </button>
                     </div>
 
-                    <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
                       <div className="space-y-1 col-span-2">
                         <Label className="text-[11px] text-muted-foreground">Strategy to Optimize</Label>
                         <Select
@@ -1210,50 +1230,6 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                       </div>
 
                       <div className="space-y-1">
-                        <Label className="text-[11px] text-muted-foreground">
-                          Max Consec.
-                        </Label>
-                        <Input
-                          type="number"
-                          min="1"
-                          max="20"
-                          step="1"
-                          disabled={isOptimizing}
-                          value={optConstraints.maxMartingaleAllowed}
-                          onChange={(e) =>
-                            setOptConstraints((prev) => ({
-                              ...prev,
-                              maxMartingaleAllowed: Math.max(
-                                1,
-                                Math.min(20, parseInt(e.target.value || '5', 10) || 1)
-                              ),
-                            }))
-                          }
-                          className="h-9 text-xs font-code tabular-nums bg-card border-white/10"
-                        />
-                      </div>
-
-                      <div className="space-y-1">
-                        <Label className="text-[11px] text-muted-foreground">
-                          Max Stake (0=All)
-                        </Label>
-                        <Input
-                          type="number"
-                          min="0"
-                          step="1"
-                          disabled={isOptimizing}
-                          value={optConstraints.maxStakeAllowed}
-                          onChange={(e) =>
-                            setOptConstraints((prev) => ({
-                              ...prev,
-                              maxStakeAllowed: Math.max(0, parseFloat(e.target.value || '0') || 0),
-                            }))
-                          }
-                          className="h-9 text-xs font-code tabular-nums bg-card border-white/10"
-                        />
-                      </div>
-
-                      <div className="space-y-1">
                         <Label
                           className="text-[11px] text-muted-foreground"
                           title="Leave 0 to run the entire tick pack and compare true Final PnL across every configuration"
@@ -1274,6 +1250,147 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                           }
                           className="h-9 text-xs font-code tabular-nums bg-card border-white/10"
                         />
+                      </div>
+                    </div>
+
+                    {/* Unified Maximum Limit (Consecutives / Max Stake + Reset/Stop) & Profit Range */}
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 pt-3 border-t border-white/10">
+                      <div className="space-y-1 lg:col-span-7">
+                        <Label
+                          className="text-[11px] text-amber-400 font-semibold"
+                          title="Choose whether Maximum applies to consecutive losses or stake amount ($), then select Reset or Stop mode"
+                        >
+                          Maximum
+                        </Label>
+                        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                          <Select
+                            disabled={isOptimizing}
+                            value={optConstraints.maxLimitMode ?? 'consecutive'}
+                            onValueChange={(v) =>
+                              setOptConstraints((prev) => ({
+                                ...prev,
+                                maxLimitMode: v as 'consecutive' | 'stake',
+                              }))
+                            }
+                          >
+                            <SelectTrigger className="h-9 w-[160px] shrink-0 text-xs font-semibold bg-card border-amber-500/30">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="consecutive" className="text-xs">
+                                Max Consecutives
+                              </SelectItem>
+                              <SelectItem value="stake" className="text-xs">
+                                Max Stake ($)
+                              </SelectItem>
+                            </SelectContent>
+                          </Select>
+
+                          {(optConstraints.maxLimitMode ?? 'consecutive') === 'consecutive' ? (
+                            <Input
+                              type="number"
+                              min="1"
+                              max="20"
+                              step="1"
+                              disabled={isOptimizing}
+                              value={optConstraints.maxMartingaleAllowed}
+                              onChange={(e) =>
+                                setOptConstraints((prev) => ({
+                                  ...prev,
+                                  maxMartingaleAllowed: Math.max(
+                                    1,
+                                    Math.min(20, parseInt(e.target.value || '5', 10) || 1)
+                                  ),
+                                }))
+                              }
+                              className="h-9 w-24 shrink-0 text-xs font-code tabular-nums bg-card border-amber-500/30"
+                            />
+                          ) : (
+                            <Input
+                              type="number"
+                              min="0.35"
+                              step="0.5"
+                              placeholder="e.g. 5"
+                              disabled={isOptimizing}
+                              value={optConstraints.maxStakeAllowed}
+                              onChange={(e) =>
+                                setOptConstraints((prev) => ({
+                                  ...prev,
+                                  maxStakeAllowed: Math.max(0, parseFloat(e.target.value || '0') || 0),
+                                }))
+                              }
+                              className="h-9 w-24 shrink-0 text-xs font-code tabular-nums bg-card border-amber-500/30"
+                            />
+                          )}
+
+                          <Select
+                            disabled={isOptimizing}
+                            value={optConstraints.resetMode ?? 'both'}
+                            onValueChange={(v) =>
+                              setOptConstraints((prev) => ({
+                                ...prev,
+                                resetMode: v as OptimizerResetMode,
+                              }))
+                            }
+                          >
+                            <SelectTrigger className="h-9 flex-1 min-w-[155px] text-xs font-semibold bg-card border-white/10">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="reset" className="text-xs">
+                                Reset Mode
+                              </SelectItem>
+                              <SelectItem value="off" className="text-xs">
+                                Stop Mode (No Reset)
+                              </SelectItem>
+                              <SelectItem value="both" className="text-xs">
+                                Test Both (Reset &amp; Stop)
+                              </SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1 lg:col-span-5">
+                        <Label
+                          className="text-[11px] text-muted-foreground"
+                          title="Only configurations finishing inside this profit range pass. Leave 0 for open bounds."
+                        >
+                          Profit Range ($ · Min / Max)
+                        </Label>
+                        <div className="flex items-center gap-2">
+                          <Input
+                            type="number"
+                            min="0"
+                            step="1"
+                            placeholder="Min (0 = >$0)"
+                            disabled={isOptimizing}
+                            value={optConstraints.profitRangeMin ?? 0}
+                            onChange={(e) =>
+                              setOptConstraints((prev) => ({
+                                ...prev,
+                                profitRangeMin: Math.max(0, parseFloat(e.target.value || '0') || 0),
+                              }))
+                            }
+                            className="h-9 text-xs font-code tabular-nums bg-card border-white/10"
+                          />
+                          <span className="text-xs text-muted-foreground shrink-0">to</span>
+                          <Input
+                            type="number"
+                            min="0"
+                            step="1"
+                            placeholder="Max (0 = any)"
+                            disabled={isOptimizing}
+                            value={optConstraints.profitRangeMax ?? 0}
+                            onChange={(e) =>
+                              setOptConstraints((prev) => ({
+                                ...prev,
+                                profitRangeMax: Math.max(0, parseFloat(e.target.value || '0') || 0),
+                              }))
+                            }
+                            className="h-9 text-xs font-code tabular-nums bg-card border-white/10"
+                          />
+                        </div>
                       </div>
                     </div>
 
@@ -1487,9 +1604,13 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                         </span>
                         <span>·</span>
                         <span>
-                          Max Consec. ≤{' '}
+                          Maximum:{' '}
                           <span className="text-amber-400 font-bold">
-                            {optConstraints.maxMartingaleAllowed}
+                            {(optConstraints.maxLimitMode ?? 'consecutive') === 'stake'
+                              ? optConstraints.maxStakeAllowed > 0
+                                ? `Stake $${optConstraints.maxStakeAllowed.toFixed(2)}`
+                                : 'Stake (Any)'
+                              : `${optConstraints.maxMartingaleAllowed} Consec.`}
                           </span>
                         </span>
                         <span>·</span>
@@ -1498,6 +1619,32 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                             ? `TP Cap: +$${optConstraints.takeProfit.toFixed(2)}`
                             : 'Mode: Full-Pack Final PnL'}
                         </span>
+                        <span>·</span>
+                        <span>
+                          Action:{' '}
+                          <span className="text-foreground font-semibold">
+                            {(optConstraints.resetMode ?? 'both') === 'both'
+                              ? 'Test Both (Reset & Stop)'
+                              : optConstraints.resetMode === 'reset'
+                              ? 'Reset Mode'
+                              : 'Stop Mode'}
+                          </span>
+                        </span>
+                        {((optConstraints.profitRangeMin ?? 0) > 0 ||
+                          (optConstraints.profitRangeMax ?? 0) > 0) && (
+                          <>
+                            <span>·</span>
+                            <span>
+                              Profit Range:{' '}
+                              <span className="text-green-400 font-semibold">
+                                ${(optConstraints.profitRangeMin ?? 0).toFixed(2)} –{' '}
+                                {(optConstraints.profitRangeMax ?? 0) > 0
+                                  ? `$${(optConstraints.profitRangeMax ?? 0).toFixed(2)}`
+                                  : '∞'}
+                              </span>
+                            </span>
+                          </>
+                        )}
                         {optConstraints.stopLoss > 0 && (
                           <>
                             <span>·</span>
@@ -1554,7 +1701,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                   {/* Rejection & Per-Recovery-Mode Summary */}
                   {optSummary && (
                     <div className="space-y-2.5">
-                      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+                      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2">
                         <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
                           <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
                             Configs Tested
@@ -1571,7 +1718,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                           <span className="text-[10px] font-semibold uppercase tracking-wider text-green-400 block">
                             Distinct Passed
                           </span>
-                          <span className="text-sm font-code font-bold tabular-nums text-green-400">
+                          <span className="text-sm font-code font-bold tabular-nums text-green-400 block">
                             {optSummary.results.length} verified
                             {optSummary.stats.passed > optSummary.results.length && (
                               <span className="text-[10px] text-muted-foreground ml-1 font-normal">
@@ -1579,6 +1726,14 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                               </span>
                             )}
                           </span>
+                          {optSummary.stats.passed > 0 && (
+                            <span className="text-[10px] font-code text-muted-foreground block">
+                              {optSummary.stats.passedWithoutReset} clean ·{' '}
+                              <span className="text-amber-400">
+                                {optSummary.stats.passedWithReset} w/ reset
+                              </span>
+                            </span>
+                          )}
                         </div>
 
                         <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
@@ -1605,6 +1760,15 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                           </span>
                           <span className="text-sm font-code font-bold tabular-nums text-red-400">
                             {optSummary.stats.discardedMaxStake.toLocaleString()}
+                          </span>
+                        </div>
+
+                        <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                            Discarded: Profit Range
+                          </span>
+                          <span className="text-sm font-code font-bold tabular-nums text-amber-400">
+                            {(optSummary.stats.discardedProfitRange ?? 0).toLocaleString()}
                           </span>
                         </div>
 
@@ -1675,7 +1839,13 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                         <span className="text-foreground font-semibold">
                           {BACKTEST_STRATEGIES.find((s) => s.id === optSummary.strategy)?.label}
                         </span>{' '}
-                        either exceeded Max Martingale ({optConstraints.maxMartingaleAllowed}), hit Stop Loss (-${optConstraints.stopLoss.toFixed(2)}), exceeded Max Stake, or ended below zero profit. Try slightly increasing Max Martingale or Stop Loss, lowering Stake, or testing a different strategy.
+                        either exceeded Maximum ({(optConstraints.maxLimitMode ?? 'consecutive') === 'stake'
+                          ? `Stake $${optConstraints.maxStakeAllowed.toFixed(2)}`
+                          : `${optConstraints.maxMartingaleAllowed} Consec.`}), hit Stop Loss (-${optConstraints.stopLoss.toFixed(2)}), fell outside your Profit Range
+                        {(optConstraints.profitRangeMin ?? 0) > 0 || (optConstraints.profitRangeMax ?? 0) > 0
+                          ? ` ($${(optConstraints.profitRangeMin ?? 0).toFixed(2)}–${(optConstraints.profitRangeMax ?? 0) > 0 ? `$${(optConstraints.profitRangeMax ?? 0).toFixed(2)}` : '∞'})`
+                          : ''}
+                        , or ended below zero profit. Try selecting &ldquo;Test Both (Reset &amp; Stop)&rdquo;, widening Profit Range, adjusting Maximum or Stop Loss, or testing a different strategy.
                       </p>
                     </div>
                   ) : optSummary ? (
@@ -1736,6 +1906,17 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                                     </span>
                                   )}
 
+                                  {res.resetCount > 0 ? (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-500/30 bg-amber-500/10 text-[10px] font-semibold text-amber-400">
+                                      <RotateCcw className="w-3 h-3" />
+                                      Reset Mode · {res.resetCount}x Reset
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-emerald-500/30 bg-emerald-500/10 text-[10px] font-semibold text-emerald-400">
+                                      No Reset Needed
+                                    </span>
+                                  )}
+
                                   {res.status === 'stopped_tp' && optConstraints.takeProfit > 0 && (
                                     <span className="text-[10px] font-code font-semibold text-green-400">
                                       · Hit TP (+${optConstraints.takeProfit.toFixed(2)})
@@ -1771,7 +1952,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                               </div>
                             </div>
 
-                            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-2 border-t border-white/10">
+                            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2 pt-2 border-t border-white/10">
                               <div className="rounded-lg bg-card/60 border border-white/5 px-2.5 py-1.5">
                                 <span className="text-[10px] uppercase text-muted-foreground block">
                                   Final PnL
@@ -1817,6 +1998,24 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                                   <span className="text-[10px] opacity-80">
                                     (-${res.maxConsecutiveLossAmount.toFixed(2)})
                                   </span>
+                                </span>
+                              </div>
+
+                              <div className="rounded-lg bg-card/60 border border-white/5 px-2.5 py-1.5">
+                                <span className="text-[10px] uppercase text-muted-foreground block">
+                                  Resets
+                                </span>
+                                <span
+                                  className={cn(
+                                    'text-xs font-code font-bold tabular-nums',
+                                    res.resetCount > 0 ? 'text-amber-400' : 'text-muted-foreground'
+                                  )}
+                                >
+                                  {res.resetCount > 0
+                                    ? `${res.resetCount}x`
+                                    : res.usedMaxMtgReset
+                                    ? '0 (Armed)'
+                                    : 'Off'}
                                 </span>
                               </div>
 
@@ -1952,9 +2151,16 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                   <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
                     Status
                   </span>
-                  <span className={cn('text-xs font-code font-bold uppercase', statusLabel.tone)}>
-                    {statusLabel.text}
-                  </span>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className={cn('text-xs font-code font-bold uppercase', statusLabel.tone)}>
+                      {statusLabel.text}
+                    </span>
+                    {(runner.resetCount ?? 0) > 0 && (
+                      <span className="text-[10px] font-code font-bold text-amber-400 tabular-nums">
+                        · {runner.resetCount}x Reset
+                      </span>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -2828,36 +3034,87 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                         </>
                       )}
 
-                      <div className="space-y-1">
-                        <Label className="text-[10px] text-muted-foreground">
-                          Max Mtg ({config.maxMartingaleAction})
+                      <div className="space-y-1 col-span-full">
+                        <Label className="text-[10px] text-amber-400 font-semibold">
+                          Maximum
                         </Label>
-                        <div className="flex gap-1.5">
-                          <Input
-                            type="number"
-                            min="0"
-                            max="25"
-                            value={config.maxMartingale}
-                            onChange={(e) =>
-                              updateConfig(
-                                'maxMartingale',
-                                Math.max(0, parseInt(e.target.value || '0', 10) || 0)
-                              )
+                        <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5">
+                          <Select
+                            value={config.maxLimitMode ?? 'consecutive'}
+                            onValueChange={(v) =>
+                              updateConfig('maxLimitMode', v as 'consecutive' | 'stake')
                             }
-                            className="h-8 w-16 text-xs font-code tabular-nums bg-card border-white/10"
-                          />
-                          <button
-                            type="button"
-                            onClick={() =>
-                              updateConfig(
-                                'maxMartingaleAction',
-                                config.maxMartingaleAction === 'reset' ? 'stop' : 'reset'
-                              )
-                            }
-                            className="h-8 px-2.5 text-[11px] font-semibold rounded-md border border-white/10 bg-card hover:bg-white/5 text-foreground uppercase whitespace-nowrap shrink-0"
                           >
-                            {config.maxMartingaleAction}
-                          </button>
+                            <SelectTrigger className="h-8 w-[145px] shrink-0 text-[11px] font-semibold bg-card border-amber-500/30">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="consecutive" className="text-xs">
+                                Max Consecutives
+                              </SelectItem>
+                              <SelectItem value="stake" className="text-xs">
+                                Max Stake ($)
+                              </SelectItem>
+                            </SelectContent>
+                          </Select>
+
+                          {(config.maxLimitMode ?? 'consecutive') === 'consecutive' ? (
+                            <Input
+                              type="number"
+                              min="0"
+                              max="25"
+                              value={config.maxMartingale}
+                              onChange={(e) =>
+                                updateConfig(
+                                  'maxMartingale',
+                                  Math.max(0, parseInt(e.target.value || '0', 10) || 0)
+                                )
+                              }
+                              className="h-8 w-20 shrink-0 text-xs font-code tabular-nums bg-card border-amber-500/30"
+                            />
+                          ) : (
+                            <Input
+                              type="number"
+                              min="0"
+                              step="0.5"
+                              placeholder="e.g. 5"
+                              value={config.maxStakeLimit ?? 0}
+                              onChange={(e) =>
+                                updateConfig(
+                                  'maxStakeLimit',
+                                  Math.max(0, parseFloat(e.target.value || '0') || 0)
+                                )
+                              }
+                              className="h-8 w-20 shrink-0 text-xs font-code tabular-nums bg-card border-amber-500/30"
+                            />
+                          )}
+
+                          <div className="grid grid-cols-2 gap-0.5 h-8 p-0.5 rounded-md border border-amber-500/30 bg-card shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => updateConfig('maxMartingaleAction', 'reset')}
+                              className={cn(
+                                'px-2.5 rounded text-[10px] font-black uppercase transition-colors',
+                                config.maxMartingaleAction === 'reset'
+                                  ? 'bg-primary text-primary-foreground shadow-sm'
+                                  : 'text-muted-foreground hover:text-foreground hover:bg-white/5'
+                              )}
+                            >
+                              Reset
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => updateConfig('maxMartingaleAction', 'stop')}
+                              className={cn(
+                                'px-2.5 rounded text-[10px] font-black uppercase transition-colors',
+                                config.maxMartingaleAction === 'stop'
+                                  ? 'bg-red-500 text-white shadow-sm'
+                                  : 'text-muted-foreground hover:text-foreground hover:bg-white/5'
+                              )}
+                            >
+                              Stop
+                            </button>
+                          </div>
                         </div>
                       </div>
                     </div>

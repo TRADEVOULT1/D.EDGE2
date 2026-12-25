@@ -41,6 +41,8 @@ export interface BacktestConfig {
   martingaleMultiplier: number;
   maxMartingale: number;
   maxMartingaleAction: 'reset' | 'stop';
+  maxLimitMode?: 'consecutive' | 'stake';
+  maxStakeLimit?: number;
   isHunterEnabled: boolean;
   isHunterCountEnabled: boolean;
   hunterCountLimit: number;
@@ -103,6 +105,7 @@ export interface BacktestRunnerState {
   currentStreakLossAmount: number;
   maxConsecutiveLosses: number;
   maxConsecutiveLossAmount: number;
+  resetCount: number;
   martingaleLevel: number;
   isHunterActive: boolean;
   hunterStrikeCount: number;
@@ -180,6 +183,7 @@ export function createInitialBacktestState(initialBalance: number): BacktestRunn
     currentStreakLossAmount: 0,
     maxConsecutiveLosses: 0,
     maxConsecutiveLossAmount: 0,
+    resetCount: 0,
     martingaleLevel: 0,
     isHunterActive: false,
     hunterStrikeCount: 0,
@@ -408,6 +412,7 @@ export function stepBacktestRunner(
   let currentStreakLossAmount = prev.currentStreakLossAmount;
   let maxConsecutiveLosses = prev.maxConsecutiveLosses;
   let maxConsecutiveLossAmount = prev.maxConsecutiveLossAmount;
+  let resetCount = prev.resetCount || 0;
   let martingaleLevel = prev.martingaleLevel;
   let isHunterActive = prev.isHunterActive;
   let hunterStrikeCount = prev.hunterStrikeCount;
@@ -514,24 +519,39 @@ export function stepBacktestRunner(
         });
       }
 
-      // Max Martingale check (matches live deriv-provider.tsx exact threshold behavior)
-      const isDexStrategy =
-        config.strategy === 'dex_even_odd' || config.strategy === 'dex_over_under';
+      // Maximum limit check (Consecutive Losses mode — unified across all strategies)
+      const activeMaxMode = config.maxLimitMode ?? 'consecutive';
       let hitMaxMtgStop = false;
-      if (!won && config.maxMartingale > 0) {
-        if (isDexStrategy && martingaleLevel >= config.maxMartingale) {
-          if (config.maxMartingaleAction === 'stop') {
-            hitMaxMtgStop = true;
-          } else {
-            martingaleLevel = 0;
-          }
-        } else if (!isDexStrategy && martingaleLevel > config.maxMartingale) {
+      let hitMaxMtgReset = false;
+      if (
+        activeMaxMode === 'consecutive' &&
+        !won &&
+        config.maxMartingale > 0 &&
+        martingaleLevel >= config.maxMartingale
+      ) {
+        if (config.maxMartingaleAction === 'stop') {
+          hitMaxMtgStop = true;
+        } else {
+          // Fresh-cycle reset: keep all history, PnL, balance, and peak stats intact
+          hitMaxMtgReset = true;
+          resetCount += 1;
           martingaleLevel = 0;
+          currentLossStreak = 0;
+          currentStreakLossAmount = 0;
+          ratioRecoveryState = { ...DEFAULT_RATIO_RECOVERY_STATE };
+          isHunterActive = false;
+          hunterStrikeCount = 0;
+          lastHunterTrade = null;
+          hunterPausedThisTick = true;
+          isVirtualShifted = false;
+          consecutiveRealLosses = 0;
+          isHuntingInReal = false;
+          consecutiveVirtualLosses = 0;
         }
       }
 
       // Hunter Protocol check (activates on loss, pauses on win or when strike limit is reached)
-      if (config.isHunterEnabled && !settling.isVirtual) {
+      if (!hitMaxMtgReset && config.isHunterEnabled && !settling.isVirtual) {
         if (won) {
           isHunterActive = false;
           hunterStrikeCount = 0;
@@ -560,7 +580,7 @@ export function stepBacktestRunner(
         stopReason = `Stop Loss limit (-$${config.stopLoss.toFixed(2)}) triggered at tick ${(idx + 1).toLocaleString()}.`;
       } else if (hitMaxMtgStop) {
         nextStatus = 'stopped_max_mtg';
-        stopReason = `Max Martingale limit (${config.maxMartingale}) reached at tick ${(idx + 1).toLocaleString()}.`;
+        stopReason = `Max Consecutive limit (${config.maxMartingale}) reached at tick ${(idx + 1).toLocaleString()}.`;
       }
     }
   }
@@ -651,23 +671,58 @@ export function stepBacktestRunner(
         }
       }
 
-      lastHunterTrade = { type: signal.type, barrier: signal.barrier };
-      openTrade = {
-        id: `bt-${idx}-${epoch}`,
-        tickIndex: idx,
-        epoch,
-        symbol: pack.symbol,
-        type: signal.type,
-        barrier: signal.barrier,
-        entryDigit: digit,
-        stake: nextStake,
-        status: 'open',
-        profit: 0,
-        martingaleLevel: nextTradeIsVirtual ? 0 : martingaleLevel,
-        isVirtual: nextTradeIsVirtual,
-        isHunter: hunterKickstarted,
-        payoutRatioUsed: ratio,
-      };
+      let tradeIsHunter = hunterKickstarted;
+      const stakeLimit = Number(config.maxStakeLimit) || 0;
+      let stopForMaxStake = false;
+      if (
+        !nextTradeIsVirtual &&
+        (config.maxLimitMode ?? 'consecutive') === 'stake' &&
+        stakeLimit > 0 &&
+        nextStake > stakeLimit &&
+        nextStake > baseStake
+      ) {
+        if (config.maxMartingaleAction === 'stop') {
+          stopForMaxStake = true;
+          nextStatus = 'stopped_max_mtg';
+          stopReason = `Maximum Stake limit ($${stakeLimit.toFixed(2)}) would be exceeded by next stake ($${nextStake.toFixed(2)}) at tick ${(idx + 1).toLocaleString()}.`;
+        } else {
+          // Fresh-cycle reset: keep all history, PnL, balance, and peak stats intact
+          resetCount += 1;
+          martingaleLevel = 0;
+          currentLossStreak = 0;
+          currentStreakLossAmount = 0;
+          ratioRecoveryState = { ...DEFAULT_RATIO_RECOVERY_STATE };
+          isHunterActive = false;
+          hunterStrikeCount = 0;
+          lastHunterTrade = null;
+          isVirtualShifted = false;
+          consecutiveRealLosses = 0;
+          isHuntingInReal = false;
+          consecutiveVirtualLosses = 0;
+          nextStake = baseStake;
+          tradeIsHunter = false;
+        }
+      }
+
+      if (!stopForMaxStake) {
+        lastHunterTrade = { type: signal.type, barrier: signal.barrier };
+        openTrade = {
+          id: `bt-${idx}-${epoch}`,
+          tickIndex: idx,
+          epoch,
+          symbol: pack.symbol,
+          type: signal.type,
+          barrier: signal.barrier,
+          entryDigit: digit,
+          stake: nextStake,
+          status: 'open',
+          profit: 0,
+          martingaleLevel: nextTradeIsVirtual ? 0 : martingaleLevel,
+          isVirtual: nextTradeIsVirtual,
+          isHunter: tradeIsHunter,
+          payoutRatioUsed: ratio,
+        };
+      }
     }
   } else if (!isTerminal && hunterPausedThisTick && config.strategy === 'ai_trade') {
     const pausedRawSignal = evaluateStrategySignal(idx, pack, config, discoveredPatterns, aiGaps);
@@ -692,6 +747,7 @@ export function stepBacktestRunner(
     currentStreakLossAmount,
     maxConsecutiveLosses,
     maxConsecutiveLossAmount,
+    resetCount,
     martingaleLevel,
     isHunterActive,
     hunterStrikeCount,
@@ -855,6 +911,7 @@ export async function runFullBacktestAnalysisAsync(params: {
   let currentStreakLossAmount = 0;
   let maxConsecutiveLosses = 0;
   let maxConsecutiveLossAmount = 0;
+  let resetCount = 0;
   let martingaleLevel = 0;
   let isHunterActive = false;
   let hunterStrikeCount = 0;
@@ -1062,17 +1119,37 @@ export async function runFullBacktestAnalysisAsync(params: {
           });
         }
 
+        const activeMaxMode = config.maxLimitMode ?? 'consecutive';
         let hitMaxMtgStop = false;
-        if (!won && config.maxMartingale > 0) {
-          if (isDexStrategy && martingaleLevel >= config.maxMartingale) {
-            if (config.maxMartingaleAction === 'stop') hitMaxMtgStop = true;
-            else martingaleLevel = 0;
-          } else if (!isDexStrategy && martingaleLevel > config.maxMartingale) {
+        let hitMaxMtgReset = false;
+        if (
+          activeMaxMode === 'consecutive' &&
+          !won &&
+          config.maxMartingale > 0 &&
+          martingaleLevel >= config.maxMartingale
+        ) {
+          if (config.maxMartingaleAction === 'stop') {
+            hitMaxMtgStop = true;
+          } else {
+            // Fresh-cycle reset: preserve all trade history, PnL, balance, and peak stats
+            hitMaxMtgReset = true;
+            resetCount += 1;
             martingaleLevel = 0;
+            currentLossStreak = 0;
+            currentStreakLossAmount = 0;
+            ratioRecoveryState = { ...DEFAULT_RATIO_RECOVERY_STATE };
+            isHunterActive = false;
+            hunterStrikeCount = 0;
+            lastHunterTrade = null;
+            hunterPausedThisTick = true;
+            isVirtualShifted = false;
+            consecutiveRealLosses = 0;
+            isHuntingInReal = false;
+            consecutiveVirtualLosses = 0;
           }
         }
 
-        if (config.isHunterEnabled && !settling.isVirtual) {
+        if (!hitMaxMtgReset && config.isHunterEnabled && !settling.isVirtual) {
           if (won) {
             isHunterActive = false;
             hunterStrikeCount = 0;
@@ -1099,7 +1176,7 @@ export async function runFullBacktestAnalysisAsync(params: {
           stopReason = `Stop Loss limit (-$${config.stopLoss.toFixed(2)}) triggered at tick ${(idx + 1).toLocaleString()}.`;
         } else if (hitMaxMtgStop) {
           status = 'stopped_max_mtg';
-          stopReason = `Max Martingale limit (${config.maxMartingale}) reached at tick ${(idx + 1).toLocaleString()}.`;
+          stopReason = `Max Consecutive limit (${config.maxMartingale}) reached at tick ${(idx + 1).toLocaleString()}.`;
         }
       }
     }
@@ -1180,23 +1257,58 @@ export async function runFullBacktestAnalysisAsync(params: {
           }
         }
 
-        lastHunterTrade = { type: signal.type, barrier: signal.barrier };
-        openTrade = {
-          id: `bt-${idx}-${epoch}`,
-          tickIndex: idx,
-          epoch,
-          symbol: pack.symbol,
-          type: signal.type,
-          barrier: signal.barrier,
-          entryDigit: digit,
-          stake: nextStake,
-          status: 'open',
-          profit: 0,
-          martingaleLevel: nextTradeIsVirtual ? 0 : martingaleLevel,
-          isVirtual: nextTradeIsVirtual,
-          isHunter: hunterKickstarted,
-          payoutRatioUsed: ratio,
-        };
+        let tradeIsHunter = hunterKickstarted;
+        const stakeLimit = Number(config.maxStakeLimit) || 0;
+        let stopForMaxStake = false;
+        if (
+          !nextTradeIsVirtual &&
+          (config.maxLimitMode ?? 'consecutive') === 'stake' &&
+          stakeLimit > 0 &&
+          nextStake > stakeLimit &&
+          nextStake > baseStake
+        ) {
+          if (config.maxMartingaleAction === 'stop') {
+            stopForMaxStake = true;
+            status = 'stopped_max_mtg';
+            stopReason = `Maximum Stake limit ($${stakeLimit.toFixed(2)}) would be exceeded by next stake ($${nextStake.toFixed(2)}) at tick ${(idx + 1).toLocaleString()}.`;
+          } else {
+            // Fresh-cycle reset: preserve all trade history, PnL, balance, and peak stats
+            resetCount += 1;
+            martingaleLevel = 0;
+            currentLossStreak = 0;
+            currentStreakLossAmount = 0;
+            ratioRecoveryState = { ...DEFAULT_RATIO_RECOVERY_STATE };
+            isHunterActive = false;
+            hunterStrikeCount = 0;
+            lastHunterTrade = null;
+            isVirtualShifted = false;
+            consecutiveRealLosses = 0;
+            isHuntingInReal = false;
+            consecutiveVirtualLosses = 0;
+            nextStake = baseStake;
+            tradeIsHunter = false;
+          }
+        }
+
+        if (!stopForMaxStake) {
+          lastHunterTrade = { type: signal.type, barrier: signal.barrier };
+          openTrade = {
+            id: `bt-${idx}-${epoch}`,
+            tickIndex: idx,
+            epoch,
+            symbol: pack.symbol,
+            type: signal.type,
+            barrier: signal.barrier,
+            entryDigit: digit,
+            stake: nextStake,
+            status: 'open',
+            profit: 0,
+            martingaleLevel: nextTradeIsVirtual ? 0 : martingaleLevel,
+            isVirtual: nextTradeIsVirtual,
+            isHunter: tradeIsHunter,
+            payoutRatioUsed: ratio,
+          };
+        }
       }
     } else if (!isTerminal && hunterPausedThisTick && config.strategy === 'ai_trade') {
       const pausedRawSignal = evalSignalAt(idx, discoveredPatterns, aiGaps);
@@ -1206,7 +1318,13 @@ export async function runFullBacktestAnalysisAsync(params: {
       stopReason = `Completed full ${totalTicks.toLocaleString()}-tick analysis.`;
     }
 
-    if (isTerminal) break;
+    if (
+      status === 'stopped_tp' ||
+      status === 'stopped_sl' ||
+      status === 'stopped_max_mtg'
+    ) {
+      break;
+    }
 
     if ((idx + 1) % chunkSize === 0 || idx === totalTicks - 1) {
       const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -1247,6 +1365,7 @@ export async function runFullBacktestAnalysisAsync(params: {
               currentStreakLossAmount,
               maxConsecutiveLosses,
               maxConsecutiveLossAmount,
+              resetCount,
               martingaleLevel,
               isHunterActive,
               hunterStrikeCount,
@@ -1301,6 +1420,7 @@ export async function runFullBacktestAnalysisAsync(params: {
       currentStreakLossAmount,
       maxConsecutiveLosses,
       maxConsecutiveLossAmount,
+      resetCount,
       martingaleLevel,
       isHunterActive,
       hunterStrikeCount,

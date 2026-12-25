@@ -16,6 +16,7 @@ import {
 } from './backtest-engine';
 
 export type OptimizerAiMode = 'over_under' | 'even_odd' | 'both';
+export type OptimizerResetMode = 'both' | 'reset' | 'off';
 
 export interface OptimizationConstraints {
   strategy: BacktestStrategyId;
@@ -23,8 +24,12 @@ export interface OptimizationConstraints {
   stake: number; // Base stake ($)
   takeProfit: number; // Optional TP ($); 0 = run full tick pack for true Final PnL
   stopLoss: number; // Hard stop loss ($); any hit is discarded
-  maxMartingaleAllowed: number; // Hard max consecutive losses allowed; any breach is discarded
-  maxStakeAllowed: number; // Optional max stake cap ($); 0 = capped only by startup capital
+  maxMartingaleAllowed: number; // Max consecutive losses allowed when maxLimitMode is 'consecutive'
+  maxStakeAllowed: number; // Max stake ($) allowed when maxLimitMode is 'stake' (or optional cap when > 0)
+  maxLimitMode?: 'consecutive' | 'stake'; // Active Maximum selector: consecutive losses vs max stake ($)
+  resetMode?: OptimizerResetMode; // Test both No Reset & Reset at limit, Reset only, or No Reset only
+  profitRangeMin?: number; // Optional minimum profit ($); 0 = any positive profit (> 0)
+  profitRangeMax?: number; // Optional maximum profit ($); 0 = unlimited
   // Optional AI Trade controls
   aiScannerMode?: OptimizerAiMode;
   aiOverBarrier?: number;
@@ -50,11 +55,14 @@ export interface OptimizationProgress {
 export interface OptimizationRejectionStats {
   tested: number;
   passed: number;
+  passedWithReset: number;
+  passedWithoutReset: number;
   discardedNoTrades: number;
   discardedMaxMartingale: number;
   discardedStopLoss: number;
   discardedMaxStake: number;
   discardedNegativePnl: number;
+  discardedProfitRange: number;
   discardedFullPackSl: number;
 }
 
@@ -84,6 +92,8 @@ export interface OptimizedCandidateResult {
   maxStake: number;
   maxConsecutiveLosses: number;
   maxConsecutiveLossAmount: number;
+  resetCount: number;
+  usedMaxMtgReset: boolean;
   peakMartingaleLevel: number;
   maxDrawdown: number;
   status: BacktestRunnerState['status'];
@@ -428,6 +438,7 @@ interface FastEvalOutput {
   maxStake: number;
   maxConsecutiveLosses: number;
   maxConsecutiveLossAmount: number;
+  resetCount: number;
   peakMartingaleLevel: number;
   maxDrawdown: number;
   status: BacktestRunnerState['status'];
@@ -476,6 +487,7 @@ function simulateFastOnSignals(params: {
   let currentStreakLossAmount = 0;
   let maxConsecutiveLosses = 0;
   let maxConsecutiveLossAmount = 0;
+  let resetCount = 0;
   let peakMartingaleLevel = 0;
   let martingaleLevel = 0;
   let isHunterActive = false;
@@ -521,6 +533,7 @@ function simulateFastOnSignals(params: {
       maxStake,
       maxConsecutiveLosses,
       maxConsecutiveLossAmount,
+      resetCount,
       peakMartingaleLevel,
       maxDrawdown,
       status,
@@ -597,7 +610,13 @@ function simulateFastOnSignals(params: {
             peakMartingaleLevel = martingaleLevel;
           }
 
-          if (!primarySnapshotCaptured && maxConsecutiveLosses > constraints.maxMartingaleAllowed) {
+          const enforceConsecLimit = (constraints.maxLimitMode ?? 'consecutive') === 'consecutive';
+          if (
+            !primarySnapshotCaptured &&
+            enforceConsecLimit &&
+            constraints.maxMartingaleAllowed > 0 &&
+            maxConsecutiveLosses > constraints.maxMartingaleAllowed
+          ) {
             capturePrimary('running', false);
             return primaryOut!;
           }
@@ -630,7 +649,34 @@ function simulateFastOnSignals(params: {
           }
         }
 
-        if (config.isHunterEnabled) {
+        // Fresh-cycle reset when Max Consecutive limit is reached in Reset mode
+        const activeMaxMode = config.maxLimitMode ?? 'consecutive';
+        let hitMaxMtgReset = false;
+        if (
+          activeMaxMode === 'consecutive' &&
+          !won &&
+          config.maxMartingale > 0 &&
+          config.maxMartingaleAction === 'reset' &&
+          martingaleLevel >= config.maxMartingale
+        ) {
+          hitMaxMtgReset = true;
+          resetCount += 1;
+          martingaleLevel = 0;
+          autoMtgAccumLoss = 0;
+          currentLossStreak = 0;
+          currentStreakLossAmount = 0;
+          ratioRecoveryState = { ...DEFAULT_RATIO_RECOVERY_STATE };
+          isHunterActive = false;
+          hunterStrikeCount = 0;
+          lastHunterCode = -1;
+          hunterPausedThisTick = true;
+          isVirtualShifted = false;
+          consecutiveRealLosses = 0;
+          isHuntingInReal = false;
+          consecutiveVirtualLosses = 0;
+        }
+
+        if (!hitMaxMtgReset && config.isHunterEnabled) {
           if (won) {
             isHunterActive = false;
             hunterStrikeCount = 0;
@@ -748,6 +794,33 @@ function simulateFastOnSignals(params: {
           }
         }
 
+        let tradeIsHunter = hunterKickstarted;
+        const stakeLimit = Number(config.maxStakeLimit) || 0;
+        if (
+          !nextTradeIsVirtual &&
+          (config.maxLimitMode ?? 'consecutive') === 'stake' &&
+          config.maxMartingaleAction === 'reset' &&
+          stakeLimit > 0 &&
+          nextStake > stakeLimit &&
+          nextStake > baseStake
+        ) {
+          resetCount += 1;
+          martingaleLevel = 0;
+          autoMtgAccumLoss = 0;
+          currentLossStreak = 0;
+          currentStreakLossAmount = 0;
+          ratioRecoveryState = { ...DEFAULT_RATIO_RECOVERY_STATE };
+          isHunterActive = false;
+          hunterStrikeCount = 0;
+          lastHunterCode = -1;
+          isVirtualShifted = false;
+          consecutiveRealLosses = 0;
+          isHuntingInReal = false;
+          consecutiveVirtualLosses = 0;
+          nextStake = baseStake;
+          tradeIsHunter = false;
+        }
+
         if (!primarySnapshotCaptured && !nextTradeIsVirtual) {
           if (constraints.maxStakeAllowed > 0 && nextStake > constraints.maxStakeAllowed) {
             maxStake = Math.max(maxStake, nextStake);
@@ -766,7 +839,7 @@ function simulateFastOnSignals(params: {
         openStake = nextStake;
         openRatio = ratio;
         openIsVirtual = nextTradeIsVirtual;
-        openIsHunter = hunterKickstarted;
+        openIsHunter = tradeIsHunter;
       }
     } else if (hunterPausedThisTick && isAiTrade) {
       aiLastSignalCode = signalCodes[idx];
@@ -1127,6 +1200,14 @@ function formatConfigSummary(cfg: BacktestConfig): string {
     parts.push(cfg.isHunterCountEnabled ? `Hunter(${cfg.hunterCountLimit})` : 'Hunter');
   }
 
+  if ((cfg.maxLimitMode ?? 'consecutive') === 'stake') {
+    if ((cfg.maxStakeLimit ?? 0) > 0 && cfg.maxMartingaleAction === 'reset') {
+      parts.push(`Reset@$${(cfg.maxStakeLimit ?? 0).toFixed(2)}`);
+    }
+  } else if (cfg.maxMartingale > 0 && cfg.maxMartingaleAction === 'reset') {
+    parts.push(`Reset@${cfg.maxMartingale}`);
+  }
+
   return parts.join(' · ');
 }
 
@@ -1136,8 +1217,9 @@ function outcomeSignature(st: {
   losses: number;
   maxStake: number;
   maxConsecutiveLosses: number;
+  resetCount?: number;
 }): string {
-  return `${st.netPnl.toFixed(2)}|${st.wins}|${st.losses}|${st.maxStake.toFixed(2)}|${st.maxConsecutiveLosses}`;
+  return `${st.netPnl.toFixed(2)}|${st.wins}|${st.losses}|${st.maxStake.toFixed(2)}|${st.maxConsecutiveLosses}|${st.resetCount ?? 0}`;
 }
 
 /**
@@ -1163,12 +1245,111 @@ export async function optimizeBacktestStrategyAsync(params: {
   const stats: OptimizationRejectionStats = {
     tested: 0,
     passed: 0,
+    passedWithReset: 0,
+    passedWithoutReset: 0,
     discardedNoTrades: 0,
     discardedMaxMartingale: 0,
     discardedStopLoss: 0,
     discardedMaxStake: 0,
     discardedNegativePnl: 0,
+    discardedProfitRange: 0,
     discardedFullPackSl: 0,
+  };
+
+  const limitMode: 'consecutive' | 'stake' = constraints.maxLimitMode ?? 'consecutive';
+  const resetMode: OptimizerResetMode = constraints.resetMode ?? 'both';
+  const resetVariants: Array<{
+    maxLimitMode: 'consecutive' | 'stake';
+    maxMartingale: number;
+    maxStakeLimit: number;
+    maxMartingaleAction: 'reset';
+    badge: string;
+  }> =
+    limitMode === 'stake'
+      ? resetMode === 'reset'
+        ? [
+            {
+              maxLimitMode: 'stake',
+              maxMartingale: 0,
+              maxStakeLimit: constraints.maxStakeAllowed,
+              maxMartingaleAction: 'reset',
+              badge: constraints.maxStakeAllowed > 0 ? ` · Reset@$${constraints.maxStakeAllowed}` : '',
+            },
+          ]
+        : resetMode === 'off'
+        ? [
+            {
+              maxLimitMode: 'stake',
+              maxMartingale: 0,
+              maxStakeLimit: 0,
+              maxMartingaleAction: 'reset',
+              badge: '',
+            },
+          ]
+        : [
+            {
+              maxLimitMode: 'stake',
+              maxMartingale: 0,
+              maxStakeLimit: 0,
+              maxMartingaleAction: 'reset',
+              badge: '',
+            },
+            ...(constraints.maxStakeAllowed > 0
+              ? [
+                  {
+                    maxLimitMode: 'stake' as const,
+                    maxMartingale: 0,
+                    maxStakeLimit: constraints.maxStakeAllowed,
+                    maxMartingaleAction: 'reset' as const,
+                    badge: ` · Reset@$${constraints.maxStakeAllowed}`,
+                  },
+                ]
+              : []),
+          ]
+      : resetMode === 'reset'
+      ? [
+          {
+            maxLimitMode: 'consecutive',
+            maxMartingale: constraints.maxMartingaleAllowed,
+            maxStakeLimit: 0,
+            maxMartingaleAction: 'reset',
+            badge: constraints.maxMartingaleAllowed > 0 ? ` · Reset@${constraints.maxMartingaleAllowed}` : '',
+          },
+        ]
+      : resetMode === 'off'
+      ? [
+          {
+            maxLimitMode: 'consecutive',
+            maxMartingale: 0,
+            maxStakeLimit: 0,
+            maxMartingaleAction: 'reset',
+            badge: '',
+          },
+        ]
+      : [
+          {
+            maxLimitMode: 'consecutive',
+            maxMartingale: 0,
+            maxStakeLimit: 0,
+            maxMartingaleAction: 'reset',
+            badge: '',
+          },
+          {
+            maxLimitMode: 'consecutive',
+            maxMartingale: constraints.maxMartingaleAllowed,
+            maxStakeLimit: 0,
+            maxMartingaleAction: 'reset',
+            badge: constraints.maxMartingaleAllowed > 0 ? ` · Reset@${constraints.maxMartingaleAllowed}` : '',
+          },
+        ];
+
+  const profitMin = Math.max(0, Number(constraints.profitRangeMin) || 0);
+  const profitMax = Math.max(0, Number(constraints.profitRangeMax) || 0);
+  const hasProfitRange = profitMin > 0 || profitMax > 0;
+  const isWithinProfitRange = (pnl: number): boolean => {
+    if (profitMin > 0 && pnl < profitMin) return false;
+    if (profitMax > 0 && pnl > profitMax) return false;
+    return true;
   };
 
   const modeStats: Record<BacktestRecoveryMode, { tested: number; passed: number }> = {
@@ -1444,6 +1625,10 @@ export async function optimizeBacktestStrategyAsync(params: {
       c.aiMissingDigitsCount,
       c.ratioConsecutivesToSwitch,
       c.ratioStepRecovery,
+      c.maxLimitMode ?? 'consecutive',
+      c.maxMartingale,
+      c.maxStakeLimit ?? 0,
+      c.maxMartingaleAction,
     ].join('|');
 
   interface CandidateEntry {
@@ -1483,7 +1668,11 @@ export async function optimizeBacktestStrategyAsync(params: {
       stats.discardedStopLoss += 1;
       return { passedPrimary: false, passedFullPack: false, score: -Infinity };
     }
-    if (out.maxConsecutiveLosses > constraints.maxMartingaleAllowed) {
+    if (
+      limitMode === 'consecutive' &&
+      constraints.maxMartingaleAllowed > 0 &&
+      out.maxConsecutiveLosses > constraints.maxMartingaleAllowed
+    ) {
       stats.discardedMaxMartingale += 1;
       return { passedPrimary: false, passedFullPack: false, score: -Infinity };
     }
@@ -1491,15 +1680,22 @@ export async function optimizeBacktestStrategyAsync(params: {
       stats.discardedMaxStake += 1;
       return { passedPrimary: false, passedFullPack: false, score: -Infinity };
     }
-    if (out.netPnl <= 0) {
+    const pnlToCheck = constraints.takeProfit > 0 ? out.fullPackNetPnl : out.netPnl;
+    if (pnlToCheck <= 0) {
       stats.discardedNegativePnl += 1;
+      return { passedPrimary: false, passedFullPack: false, score: -Infinity };
+    }
+    if (hasProfitRange && !isWithinProfitRange(pnlToCheck)) {
+      stats.discardedProfitRange += 1;
       return { passedPrimary: false, passedFullPack: false, score: -Infinity };
     }
 
     const fullPackBreach =
       constraints.takeProfit > 0 &&
       (out.fullPackSlHits > 0 ||
-        out.fullPackPeakConsec > constraints.maxMartingaleAllowed ||
+        (limitMode === 'consecutive' &&
+          constraints.maxMartingaleAllowed > 0 &&
+          out.fullPackPeakConsec > constraints.maxMartingaleAllowed) ||
         (constraints.maxStakeAllowed > 0 && out.fullPackPeakStake > constraints.maxStakeAllowed));
 
     if (fullPackBreach) {
@@ -1507,110 +1703,25 @@ export async function optimizeBacktestStrategyAsync(params: {
     }
 
     stats.passed += 1;
+    if (out.resetCount > 0) stats.passedWithReset += 1;
+    else stats.passedWithoutReset += 1;
     modeStats[cfg.recoveryMode].passed += 1;
     const score = scoreCandidate(out, constraints);
     return { passedPrimary: true, passedFullPack: !fullPackBreach, score };
   };
 
   const estimatedTotalTests =
-    signalPresets.length * coreRisks.length +
-    3 * (fineByMode.standard.length + fineByMode.auto_martingale.length + fineByMode.ratio_recovery.length);
+    resetVariants.length *
+    (signalPresets.length * coreRisks.length +
+      3 * (fineByMode.standard.length + fineByMode.auto_martingale.length + fineByMode.ratio_recovery.length));
 
   let lastYieldAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
   let bestNetSeen: number | null = null;
 
-  // Stage 1: Sweep ALL signal presets (+1 steps, NO truncation) x Core Risk Profiles across all 3 Recovery Modes
+  // Stage 1: Sweep ALL signal presets (+1 steps, NO truncation) x Core Risk Profiles x Reset Mode across all 3 Recovery Modes
   for (const preset of signalPresets) {
     for (const risk of coreRisks) {
-      if (shouldCancel?.()) {
-        return {
-          cancelled: true,
-          strategy,
-          durationMs: 0,
-          stats,
-          modeSummaries: makeEmptyModeSummaries(),
-          results: [],
-        };
-      }
-
-      const cfg: BacktestConfig = {
-        ...baseConfig,
-        strategy,
-        initialBalance: constraints.initialBalance,
-        stake: constraints.stake,
-        takeProfit: constraints.takeProfit,
-        stopLoss: constraints.stopLoss,
-        maxMartingale: 0,
-        maxMartingaleAction: 'reset',
-        ...preset.patch,
-        ...risk.patch,
-      };
-      const k = configKey(cfg);
-      if (seenKeys.has(k)) continue;
-      seenKeys.add(k);
-
-      const out = simulateFastOnSignals({
-        digits,
-        signalCodes: preset.signalCodes,
-        config: cfg,
-        constraints,
-        ratioByCode,
-      });
-
-      const verdict = classifyAndRecord(cfg, out);
-      const roughScore = verdict.passedPrimary
-        ? verdict.score
-        : out.wins + out.losses > 0 && !out.hitSl && !out.hitCapital
-        ? out.netPnl - Math.max(0, out.maxConsecutiveLosses - constraints.maxMartingaleAllowed) * 30
-        : -1e9;
-
-      const bestMap = stage1PresetBestByMode[cfg.recoveryMode];
-      const existing = bestMap.get(preset.label);
-      if (!existing || roughScore > existing.score) {
-        bestMap.set(preset.label, { preset, score: roughScore });
-      }
-
-      if (verdict.passedPrimary) {
-        validByMode[cfg.recoveryMode].push({
-          preset,
-          cfg,
-          out,
-          passedStrict: verdict.passedFullPack,
-          score: verdict.score,
-        });
-        const shownPnl = constraints.takeProfit > 0 ? out.fullPackNetPnl : out.netPnl;
-        if (verdict.passedFullPack && (bestNetSeen === null || shownPnl > bestNetSeen)) {
-          bestNetSeen = shownPnl;
-        }
-      }
-
-      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      if (now - lastYieldAt >= 36) {
-        lastYieldAt = now;
-        onProgress?.({
-          phase: 'signals',
-          label: `Stage 1/3 · ${recoveryModeLabel(cfg.recoveryMode)} · ${preset.label}`,
-          testedCount: stats.tested,
-          totalCount: Math.max(stats.tested + 1, estimatedTotalTests),
-          percent: Math.min(50, Math.max(5, Math.round((stats.tested / estimatedTotalTests) * 85))),
-          passedCount: stats.passed,
-          bestNetPnl: bestNetSeen,
-        });
-        await yieldToUi();
-      }
-    }
-  }
-
-  // Stage 2: Deep Fine-Tuning separately for EACH recovery mode across Virtual Hook, Virtual Shifts & Hunter Protocol
-  for (const mode of modes) {
-    const topPresets = Array.from(stage1PresetBestByMode[mode].values())
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 4)
-      .map((x) => x.preset);
-
-    const fineRisks = fineByMode[mode];
-    for (const preset of topPresets) {
-      for (const risk of fineRisks) {
+      for (const rv of resetVariants) {
         if (shouldCancel?.()) {
           return {
             cancelled: true,
@@ -1629,8 +1740,10 @@ export async function optimizeBacktestStrategyAsync(params: {
           stake: constraints.stake,
           takeProfit: constraints.takeProfit,
           stopLoss: constraints.stopLoss,
-          maxMartingale: 0,
-          maxMartingaleAction: 'reset',
+          maxLimitMode: rv.maxLimitMode,
+          maxMartingale: rv.maxMartingale,
+          maxStakeLimit: rv.maxStakeLimit,
+          maxMartingaleAction: rv.maxMartingaleAction,
           ...preset.patch,
           ...risk.patch,
         };
@@ -1647,8 +1760,20 @@ export async function optimizeBacktestStrategyAsync(params: {
         });
 
         const verdict = classifyAndRecord(cfg, out);
+        const roughScore = verdict.passedPrimary
+          ? verdict.score
+          : out.wins + out.losses > 0 && !out.hitSl && !out.hitCapital
+          ? out.netPnl - Math.max(0, out.maxConsecutiveLosses - constraints.maxMartingaleAllowed) * 30
+          : -1e9;
+
+        const bestMap = stage1PresetBestByMode[cfg.recoveryMode];
+        const existing = bestMap.get(preset.label);
+        if (!existing || roughScore > existing.score) {
+          bestMap.set(preset.label, { preset, score: roughScore });
+        }
+
         if (verdict.passedPrimary) {
-          validByMode[mode].push({
+          validByMode[cfg.recoveryMode].push({
             preset,
             cfg,
             out,
@@ -1665,15 +1790,97 @@ export async function optimizeBacktestStrategyAsync(params: {
         if (now - lastYieldAt >= 36) {
           lastYieldAt = now;
           onProgress?.({
-            phase: 'risk',
-            label: `Stage 2/3 · Tuning ${recoveryModeLabel(mode)} · ${preset.label}`,
+            phase: 'signals',
+            label: `Stage 1/3 · ${recoveryModeLabel(cfg.recoveryMode)} · ${preset.label}${rv.badge}`,
             testedCount: stats.tested,
             totalCount: Math.max(stats.tested + 1, estimatedTotalTests),
-            percent: Math.min(82, Math.max(50, Math.round((stats.tested / Math.max(1, estimatedTotalTests)) * 82))),
+            percent: Math.min(50, Math.max(5, Math.round((stats.tested / Math.max(1, estimatedTotalTests)) * 85))),
             passedCount: stats.passed,
             bestNetPnl: bestNetSeen,
           });
           await yieldToUi();
+        }
+      }
+    }
+  }
+
+  // Stage 2: Deep Fine-Tuning separately for EACH recovery mode across Virtual Hook, Virtual Shifts, Hunter Protocol & Reset Mode
+  for (const mode of modes) {
+    const topPresets = Array.from(stage1PresetBestByMode[mode].values())
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 4)
+      .map((x) => x.preset);
+
+    const fineRisks = fineByMode[mode];
+    for (const preset of topPresets) {
+      for (const risk of fineRisks) {
+        for (const rv of resetVariants) {
+          if (shouldCancel?.()) {
+            return {
+              cancelled: true,
+              strategy,
+              durationMs: 0,
+              stats,
+              modeSummaries: makeEmptyModeSummaries(),
+              results: [],
+            };
+          }
+
+          const cfg: BacktestConfig = {
+            ...baseConfig,
+            strategy,
+            initialBalance: constraints.initialBalance,
+            stake: constraints.stake,
+            takeProfit: constraints.takeProfit,
+            stopLoss: constraints.stopLoss,
+            maxLimitMode: rv.maxLimitMode,
+            maxMartingale: rv.maxMartingale,
+            maxStakeLimit: rv.maxStakeLimit,
+            maxMartingaleAction: rv.maxMartingaleAction,
+            ...preset.patch,
+            ...risk.patch,
+          };
+          const k = configKey(cfg);
+          if (seenKeys.has(k)) continue;
+          seenKeys.add(k);
+
+          const out = simulateFastOnSignals({
+            digits,
+            signalCodes: preset.signalCodes,
+            config: cfg,
+            constraints,
+            ratioByCode,
+          });
+
+          const verdict = classifyAndRecord(cfg, out);
+          if (verdict.passedPrimary) {
+            validByMode[mode].push({
+              preset,
+              cfg,
+              out,
+              passedStrict: verdict.passedFullPack,
+              score: verdict.score,
+            });
+            const shownPnl = constraints.takeProfit > 0 ? out.fullPackNetPnl : out.netPnl;
+            if (verdict.passedFullPack && (bestNetSeen === null || shownPnl > bestNetSeen)) {
+              bestNetSeen = shownPnl;
+            }
+          }
+
+          const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          if (now - lastYieldAt >= 36) {
+            lastYieldAt = now;
+            onProgress?.({
+              phase: 'risk',
+              label: `Stage 2/3 · Tuning ${recoveryModeLabel(mode)} · ${preset.label}${rv.badge}`,
+              testedCount: stats.tested,
+              totalCount: Math.max(stats.tested + 1, estimatedTotalTests),
+              percent: Math.min(82, Math.max(50, Math.round((stats.tested / Math.max(1, estimatedTotalTests)) * 82))),
+              passedCount: stats.passed,
+              bestNetPnl: bestNetSeen,
+            });
+            await yieldToUi();
+          }
         }
       }
     }
@@ -1769,15 +1976,21 @@ export async function optimizeBacktestStrategyAsync(params: {
 
     const st = exact.state;
     const exactBreachedSl = st.status === 'stopped_sl' || st.balance <= 0;
-    const exactBreachedMtg = st.maxConsecutiveLosses > constraints.maxMartingaleAllowed;
+    const exactBreachedMtg =
+      limitMode === 'consecutive' &&
+      constraints.maxMartingaleAllowed > 0 &&
+      st.maxConsecutiveLosses > constraints.maxMartingaleAllowed;
     const exactBreachedStake =
       constraints.maxStakeAllowed > 0 && st.maxStake > constraints.maxStakeAllowed;
+    const exactPnlToCheck = constraints.takeProfit > 0 ? entry.out.fullPackNetPnl : st.netPnl;
+    const exactBreachedProfitRange = hasProfitRange && !isWithinProfitRange(exactPnlToCheck);
 
     if (
       exactBreachedSl ||
       exactBreachedMtg ||
       exactBreachedStake ||
-      st.netPnl <= 0 ||
+      exactPnlToCheck <= 0 ||
+      exactBreachedProfitRange ||
       st.wins + st.losses === 0
     ) {
       continue;
@@ -1792,7 +2005,9 @@ export async function optimizeBacktestStrategyAsync(params: {
     const fullSafe =
       constraints.takeProfit === 0 ||
       (entry.out.fullPackSlHits === 0 &&
-        entry.out.fullPackPeakConsec <= constraints.maxMartingaleAllowed &&
+        (limitMode !== 'consecutive' ||
+          constraints.maxMartingaleAllowed <= 0 ||
+          entry.out.fullPackPeakConsec <= constraints.maxMartingaleAllowed) &&
         (constraints.maxStakeAllowed <= 0 || entry.out.fullPackPeakStake <= constraints.maxStakeAllowed));
 
     verifiedResults.push({
@@ -1811,6 +2026,12 @@ export async function optimizeBacktestStrategyAsync(params: {
       maxStake: st.maxStake,
       maxConsecutiveLosses: st.maxConsecutiveLosses,
       maxConsecutiveLossAmount: st.maxConsecutiveLossAmount,
+      resetCount: st.resetCount || 0,
+      usedMaxMtgReset:
+        entry.cfg.maxMartingaleAction === 'reset' &&
+        ((entry.cfg.maxLimitMode ?? 'consecutive') === 'stake'
+          ? (entry.cfg.maxStakeLimit ?? 0) > 0
+          : entry.cfg.maxMartingale > 0),
       peakMartingaleLevel: entry.out.peakMartingaleLevel,
       maxDrawdown: entry.out.maxDrawdown,
       status: st.status,

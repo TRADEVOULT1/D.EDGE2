@@ -9,6 +9,8 @@ import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { Gavel, TrendingUp, TrendingDown, Wallet, Loader2, ShieldAlert, Binary, Ghost, Zap, Crosshair } from 'lucide-react';
 import { RatioRecoveryControl } from '@/components/dashboard/ratio-recovery-control';
+import { MaximumLimitControl } from '@/components/dashboard/maximum-limit-control';
+import { cn } from '@/lib/utils';
 
 export function TradeControls() {
   const { 
@@ -53,7 +55,7 @@ export function TradeControls() {
         </div>
       </CardHeader>
       <CardContent className="p-3 md:p-4 space-y-4 flex-1 flex flex-col">
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           <div className="space-y-1">
             <Label className="text-[9px] font-bold uppercase text-muted-foreground">Stake ($)</Label>
             <Input type="number" className="h-9 text-xs md:text-sm font-code tabular-nums font-bold bg-background border-white/10" value={executionSettings.stake || ''} onChange={(e) => setExecutionSettings({ stake: e.target.value })} disabled={isAutoTrading} />
@@ -63,20 +65,26 @@ export function TradeControls() {
             <Input type="number" step="0.1" className="h-9 text-xs md:text-sm font-code tabular-nums font-bold bg-background border-white/10" value={executionSettings.martingale || ''} onChange={(e) => setExecutionSettings({ martingale: e.target.value })} disabled={isAutoTrading || executionSettings.isAutoMartingaleEnabled || executionSettings.isRatioRecoveryEnabled} />
           </div>
           <div className="space-y-1">
-            <Label className="text-[9px] font-bold uppercase text-red-500 flex items-center gap-1">
-              <ShieldAlert className="w-3 h-3" /> Max Matica
-            </Label>
-            <Input type="number" min="1" className="h-9 text-xs md:text-sm font-code tabular-nums font-bold border-red-500/20 bg-background" value={executionSettings.maxMartingale || ''} onChange={(e) => setExecutionSettings({ maxMartingale: e.target.value })} disabled={isAutoTrading} />
-          </div>
-          <div className="space-y-1">
             <Label className="text-[9px] font-bold uppercase text-green-500">TP</Label>
             <Input type="number" className="h-9 text-xs md:text-sm border-green-500/30 font-code tabular-nums font-bold bg-background" value={executionSettings.takeProfit || ''} onChange={(e) => setExecutionSettings({ takeProfit: e.target.value })} disabled={isAutoTrading} />
           </div>
-          <div className="space-y-1 col-span-2 sm:col-span-1">
+          <div className="space-y-1">
             <Label className="text-[9px] font-bold uppercase text-red-500">SL</Label>
             <Input type="number" className="h-9 text-xs md:text-sm border-red-500/30 font-code tabular-nums font-bold bg-background" value={executionSettings.stopLoss || ''} onChange={(e) => setExecutionSettings({ stopLoss: e.target.value })} disabled={isAutoTrading} />
           </div>
         </div>
+
+        <MaximumLimitControl
+          mode={executionSettings.maxLimitMode ?? 'consecutive'}
+          consecutiveValue={executionSettings.maxMartingale || ''}
+          stakeValue={executionSettings.maxStakeLimit || ''}
+          action={executionSettings.maxMartingaleAction ?? 'reset'}
+          disabled={isAutoTrading}
+          onModeChange={(maxLimitMode) => setExecutionSettings({ maxLimitMode })}
+          onConsecutiveChange={(maxMartingale) => setExecutionSettings({ maxMartingale })}
+          onStakeChange={(maxStakeLimit) => setExecutionSettings({ maxStakeLimit })}
+          onActionChange={(maxMartingaleAction) => setExecutionSettings({ maxMartingaleAction })}
+        />
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 border-t border-white/5 pt-3">
           <div className="space-y-2 p-2.5 bg-white/[0.03] rounded-lg border border-white/10">

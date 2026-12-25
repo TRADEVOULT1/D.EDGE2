@@ -13,6 +13,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Wand2, Target as HunterIcon, TrendingUp, TrendingDown, Play, Square, Loader2, Binary, CircleDot, ShieldAlert, Zap, Bot, Hash, Sparkles, ShieldCheck, Globe, Percent } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { RatioRecoveryControl } from '@/components/dashboard/ratio-recovery-control';
+import { MaximumLimitControl } from '@/components/dashboard/maximum-limit-control';
 
 export function OverUnderMagicControls() {
   const { 
@@ -140,12 +141,6 @@ export function OverUnderMagicControls() {
             <Input type="number" step="0.1" className="h-9 font-code font-bold bg-background border-white/10" value={executionSettings.martingale} onChange={(e) => setExecutionSettings({ martingale: e.target.value })} disabled={isMonitoring || executionSettings.isRatioRecoveryEnabled} />
           </div>
           <div className="space-y-1.5">
-            <Label className="text-[9px] font-bold uppercase text-red-500 flex items-center gap-1">
-              <ShieldAlert className="w-3 h-3" /> Max Martingale
-            </Label>
-            <Input type="number" min="1" className="h-9 font-code font-bold border-red-500/20 bg-background" value={executionSettings.maxMartingale} onChange={(e) => setExecutionSettings({ maxMartingale: e.target.value })} disabled={isMonitoring} />
-          </div>
-          <div className="space-y-1.5">
             <div className="flex items-center justify-between mb-0.5">
               <Label className="text-[9px] font-bold uppercase text-primary">Over Pred.</Label>
               <span className="text-[8px] font-bold text-green-500">{overPercent}%</span>
@@ -168,6 +163,19 @@ export function OverUnderMagicControls() {
             <Input type="number" className="h-9 font-code font-bold border-red-500/30 bg-background" value={executionSettings.stopLoss} onChange={(e) => setExecutionSettings({ stopLoss: e.target.value })} disabled={isMonitoring} />
           </div>
         </div>
+
+        <MaximumLimitControl
+          mode={executionSettings.maxLimitMode ?? 'consecutive'}
+          consecutiveValue={executionSettings.maxMartingale || ''}
+          stakeValue={executionSettings.maxStakeLimit || ''}
+          action={executionSettings.maxMartingaleAction ?? 'reset'}
+          disabled={isMonitoring}
+          currentLevel={currentMartingaleLevel}
+          onModeChange={(maxLimitMode) => setExecutionSettings({ maxLimitMode })}
+          onConsecutiveChange={(maxMartingale) => setExecutionSettings({ maxMartingale })}
+          onStakeChange={(maxStakeLimit) => setExecutionSettings({ maxStakeLimit })}
+          onActionChange={(maxMartingaleAction) => setExecutionSettings({ maxMartingaleAction })}
+        />
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6 border-t border-white/5 pt-4">
           <div className="space-y-4">

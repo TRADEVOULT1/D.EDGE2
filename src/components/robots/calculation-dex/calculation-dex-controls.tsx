@@ -8,6 +8,7 @@ import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { MaximumLimitControl } from '@/components/dashboard/maximum-limit-control';
 import {
   Calculator,
   Play,
@@ -169,7 +170,7 @@ export function CalculationDexControls() {
 
         <CardContent className="p-3 md:p-5 space-y-4 flex-1 flex flex-col">
           {/* Core Financial Parameters */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div className="space-y-1">
               <Label className="text-[9px] font-bold uppercase text-muted-foreground">Stake ($)</Label>
               <Input
@@ -212,70 +213,29 @@ export function CalculationDexControls() {
                 disabled={isMonitoringDex}
               />
             </div>
-            <div className="space-y-1">
-              <div className="flex items-center justify-between gap-1">
-                <Label className="text-[9px] font-bold uppercase text-amber-400">Max Mtg</Label>
-                {currentMartingaleLevel > 0 && (
-                  <span className="text-[9px] font-code font-black text-amber-400 tabular-nums">
-                    {currentMartingaleLevel}/{executionSettings.maxMartingale || '∞'}
-                  </span>
-                )}
-              </div>
-              <Input
-                type="number"
-                min="1"
-                step="1"
-                placeholder="e.g. 10"
-                className="h-9 font-code tabular-nums font-bold border-amber-500/30 bg-background"
-                value={executionSettings.maxMartingale ?? ''}
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  if (raw === '') {
-                    setExecutionSettings({ maxMartingale: '' });
-                    return;
-                  }
-                  const num = parseInt(raw, 10);
-                  if (!Number.isNaN(num)) {
-                    setExecutionSettings({ maxMartingale: String(Math.max(1, num)) });
-                  }
-                }}
-                disabled={isMonitoringDex}
-              />
-            </div>
-            <div className="space-y-1">
-              <Label className="text-[9px] font-bold uppercase text-amber-400">Max Mtg Action</Label>
-              <div className="grid grid-cols-2 gap-1 h-9 p-1 rounded-md border border-amber-500/30 bg-background">
-                <button
-                  type="button"
-                  disabled={isMonitoringDex}
-                  onClick={() => setExecutionSettings({ maxMartingaleAction: 'reset' })}
-                  className={cn(
-                    "rounded text-[10px] font-black uppercase tracking-wider transition-colors",
-                    (executionSettings.maxMartingaleAction ?? 'reset') === 'reset'
-                      ? "bg-primary text-primary-foreground shadow-sm"
-                      : "text-muted-foreground hover:text-foreground hover:bg-white/5",
-                    isMonitoringDex && "opacity-50 cursor-not-allowed"
-                  )}
-                >
-                  Reset
-                </button>
-                <button
-                  type="button"
-                  disabled={isMonitoringDex}
-                  onClick={() => setExecutionSettings({ maxMartingaleAction: 'stop' })}
-                  className={cn(
-                    "rounded text-[10px] font-black uppercase tracking-wider transition-colors",
-                    executionSettings.maxMartingaleAction === 'stop'
-                      ? "bg-red-500 text-white shadow-sm"
-                      : "text-muted-foreground hover:text-foreground hover:bg-white/5",
-                    isMonitoringDex && "opacity-50 cursor-not-allowed"
-                  )}
-                >
-                  Stop
-                </button>
-              </div>
-            </div>
           </div>
+
+          <MaximumLimitControl
+            mode={executionSettings.maxLimitMode ?? 'consecutive'}
+            consecutiveValue={executionSettings.maxMartingale ?? ''}
+            stakeValue={executionSettings.maxStakeLimit ?? ''}
+            action={executionSettings.maxMartingaleAction ?? 'reset'}
+            disabled={isMonitoringDex}
+            currentLevel={currentMartingaleLevel}
+            onModeChange={(maxLimitMode) => setExecutionSettings({ maxLimitMode })}
+            onConsecutiveChange={(raw) => {
+              if (raw === '') {
+                setExecutionSettings({ maxMartingale: '' });
+                return;
+              }
+              const num = parseInt(raw, 10);
+              if (!Number.isNaN(num)) {
+                setExecutionSettings({ maxMartingale: String(Math.max(1, num)) });
+              }
+            }}
+            onStakeChange={(maxStakeLimit) => setExecutionSettings({ maxStakeLimit })}
+            onActionChange={(maxMartingaleAction) => setExecutionSettings({ maxMartingaleAction })}
+          />
 
           {/* Discovery Settings Row */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 border-t border-white/5 pt-3">
