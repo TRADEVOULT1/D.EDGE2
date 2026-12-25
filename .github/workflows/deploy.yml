@@ -36,6 +36,7 @@ jobs:
 
       - name: Build static export
         env:
+          NODE_ENV: production
           NEXT_PUBLIC_BASE_PATH: ${{ steps.pages.outputs.base_path }}
           NEXT_PUBLIC_DERIV_APP_ID: ${{ vars.NEXT_PUBLIC_DERIV_APP_ID }}
           NEXT_PUBLIC_DERIV_REDIRECT_URI: ${{ vars.NEXT_PUBLIC_DERIV_REDIRECT_URI }}
