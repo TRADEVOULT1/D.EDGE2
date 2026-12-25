@@ -1,0 +1,7 @@
+{
+  "name": "D.EDGE",
+  "description": "Advanced trading intelligence and AI-powered volatility anomaly advisor for Deriv markets.",
+  "capabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

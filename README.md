@@ -1,11 +1,18 @@
-<div align="center">
+# D.EDGE - Advanced Trading Intelligence
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+Next.js 15 trading intelligence dashboard configured as a **static export** for **GitHub Pages**, communicating directly with Deriv's HTTPS REST & WebSocket APIs from the browser.
 
-  <h1>Built with AI Studio</h2>
+## Deploying to GitHub Pages
 
-  <p>The fastest path from prompt to production with Gemini.</p>
-
-  <a href="https://aistudio.google.com/apps">Start building</a>
-
-</div>
+1. **Push to GitHub**: Commit and push this repository to your GitHub repository (`main` or `master` branch).
+2. **Enable GitHub Pages**:
+   - Open your repository on GitHub and go to **Settings -> Pages**.
+   - Under **Build and deployment -> Source**, select **GitHub Actions**.
+3. **Automatic Deploy**:
+   - The included workflow (`.github/workflows/deploy.yml`) automatically installs dependencies, detects your repository `basePath`, builds the static site into `./out`, adds `.nojekyll`, and publishes it to GitHub Pages.
+4. **Optional Repository Variables** (**Settings -> Secrets and variables -> Actions -> Variables**):
+   - `NEXT_PUBLIC_DERIV_APP_ID`: Custom Deriv App ID (uses built-in default if omitted).
+   - `NEXT_PUBLIC_DERIV_REDIRECT_URI`: Custom OAuth callback URL (defaults to `<your-pages-url>/callback/`).
+5. **Post-Deploy Checklist**:
+   - **Firebase Authentication**: Add your GitHub Pages domain (e.g., `<username>.github.io`) to **Firebase Console -> Authentication -> Settings -> Authorized domains**.
+   - **Login**: Use **PAT Login** or **API Token** directly from the browser.
