@@ -286,6 +286,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
       stdMultMax: initialCfg.strategy === 'digit_match' ? 2.4 : 2.5,
       profitRangeMin: 0,
       profitRangeMax: 0,
+      maxDailyDrawdown: 0,
       aiScannerMode: initialCfg.aiScannerMode || 'over_under',
       aiOverBarrier: initialCfg.barrier,
       aiUnderBarrier: initialCfg.underBarrier,
@@ -1649,9 +1650,9 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                       </div>
                     </div>
 
-                    {/* Scan Depth & Incremental Multiplier (+0.1 step) Controls */}
+                    {/* Scan Depth, Incremental Multiplier (+0.1 step) & Max Daily Drawdown Controls */}
                     <div className="grid grid-cols-1 md:grid-cols-12 gap-3 pt-3 border-t border-white/10">
-                      <div className="space-y-1 md:col-span-5">
+                      <div className="space-y-1 md:col-span-4">
                         <Label className="text-[11px] text-muted-foreground">
                           Scan Mode (Permutation Depth)
                         </Label>
@@ -1679,12 +1680,12 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                         </Select>
                       </div>
 
-                      <div className="space-y-1 md:col-span-4">
+                      <div className="space-y-1 md:col-span-3">
                         <Label
                           className="text-[11px] text-muted-foreground"
                           title="Steps Standard Martingale multiplier by +0.1 one at a time from Min to Max."
                         >
-                          Std. Multiplier Range (+0.1 step)
+                          Std. Multiplier Range (+0.1)
                         </Label>
                         <div className="flex items-center gap-2">
                           <Input
@@ -1732,10 +1733,34 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                         </div>
                       </div>
 
+                      <div className="space-y-1 md:col-span-2">
+                        <Label
+                          className="text-[11px] text-muted-foreground"
+                          title="Maximum allowed intraday drawdown ($) on any trading day. Set 0 to disable."
+                        >
+                          Max Daily Drawdown ($)
+                        </Label>
+                        <Input
+                          type="number"
+                          min="0"
+                          step="1"
+                          placeholder="0 = Off"
+                          disabled={isOptimizing}
+                          value={optConstraints.maxDailyDrawdown ?? 0}
+                          onChange={(e) =>
+                            setOptConstraints((prev) => ({
+                              ...prev,
+                              maxDailyDrawdown: Math.max(0, parseFloat(e.target.value || '0') || 0),
+                            }))
+                          }
+                          className="h-9 text-xs font-code tabular-nums bg-card border-red-500/30"
+                        />
+                      </div>
+
                       <div className="flex items-end md:col-span-3">
                         <p className="text-[11px] text-muted-foreground leading-snug pb-1">
                           {(optConstraints.scanDepth ?? 'balanced') === 'exhaustive'
-                            ? 'Tests every combination one by one across Virtual Hook, Virtual Shift, Hunter & Reset. May take longer on large packs.'
+                            ? 'Tests every combination one by one across Virtual Hook, Virtual Shift, Hunter & Reset.'
                             : 'Scans every signal preset, then sweeps +0.1 multiplier and +1 Ratio/Virtual/Hunter steps on the top 16 per mode.'}
                         </p>
                       </div>
@@ -2100,6 +2125,17 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                             </span>
                           </>
                         )}
+                        {(optConstraints.maxDailyDrawdown ?? 0) > 0 && (
+                          <>
+                            <span>·</span>
+                            <span>
+                              Max Daily DD:{' '}
+                              <span className="text-red-400 font-semibold">
+                                ${(optConstraints.maxDailyDrawdown ?? 0).toFixed(2)}
+                              </span>
+                            </span>
+                          </>
+                        )}
                         {optConstraints.stopLoss > 0 && (
                           <>
                             <span>·</span>
@@ -2161,7 +2197,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                   {/* Rejection & Per-Recovery-Mode Summary */}
                   {optSummary && (
                     <div className="space-y-2.5">
-                      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2">
                         <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
                           <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
                             Configs Tested
@@ -2229,6 +2265,15 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                           </span>
                           <span className="text-sm font-code font-bold tabular-nums text-amber-400">
                             {(optSummary.stats.discardedProfitRange ?? 0).toLocaleString()}
+                          </span>
+                        </div>
+
+                        <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                            Discarded: Daily DD
+                          </span>
+                          <span className="text-sm font-code font-bold tabular-nums text-red-400">
+                            {(optSummary.stats.discardedMaxDailyDrawdown ?? 0).toLocaleString()}
                           </span>
                         </div>
 
@@ -2515,8 +2560,11 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                                 <span className="text-[10px] uppercase text-muted-foreground block">
                                   Max Drawdown
                                 </span>
-                                <span className="text-xs font-code font-bold tabular-nums text-foreground">
+                                <span className="text-xs font-code font-bold tabular-nums text-foreground block">
                                   ${res.maxDrawdown.toFixed(2)}
+                                </span>
+                                <span className="text-[10px] font-code text-muted-foreground tabular-nums block">
+                                  Daily: ${res.maxDailyDrawdown.toFixed(2)}
                                 </span>
                               </div>
 

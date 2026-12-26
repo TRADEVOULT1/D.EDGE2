@@ -161,6 +161,30 @@ export function calcMaxConsecutiveWins(
 }
 
 /**
+ * Returns the maximum real stake dollar amount placed across trade history,
+ * ignoring virtual and interrupted ('nil') trades.
+ */
+export function calcMaxStake(
+  history: ReadonlyArray<{
+    is_virtual_trade?: boolean;
+    status: string;
+    stake: number;
+  }>
+): number {
+  let maxStake = 0;
+  for (let i = 0; i < history.length; i++) {
+    const item = history[i];
+    if (!item || item.is_virtual_trade) continue;
+    if (item.status === 'nil') continue;
+    const s = Number(item.stake);
+    if (Number.isFinite(s) && s > maxStake) {
+      maxStake = s;
+    }
+  }
+  return Math.round((maxStake + Number.EPSILON) * 100) / 100;
+}
+
+/**
  * Calculates the exact next trade stake for Auto Martingale using the selected
  * contract's payout ratio so that winning recovers 100% of the accumulated loss.
  */

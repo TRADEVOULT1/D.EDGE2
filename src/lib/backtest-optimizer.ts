@@ -34,6 +34,7 @@ export interface OptimizationConstraints {
   stdMultMax?: number; // Ending Standard Martingale multiplier (step +0.1)
   profitRangeMin?: number; // Optional minimum profit ($); 0 = any positive profit (> 0)
   profitRangeMax?: number; // Optional maximum profit ($); 0 = unlimited
+  maxDailyDrawdown?: number; // Optional max intraday drawdown ($ per local calendar day); 0 = disabled
   // Optional AI Trade controls
   aiScannerMode?: OptimizerAiMode;
   aiOverBarrier?: number;
@@ -73,6 +74,7 @@ export interface OptimizationRejectionStats {
   discardedMaxStake: number;
   discardedNegativePnl: number;
   discardedProfitRange: number;
+  discardedMaxDailyDrawdown: number;
   discardedFullPackSl: number;
 }
 
@@ -106,6 +108,7 @@ export interface OptimizedCandidateResult {
   usedMaxMtgReset: boolean;
   peakMartingaleLevel: number;
   maxDrawdown: number;
+  maxDailyDrawdown: number;
   status: BacktestRunnerState['status'];
   // Multi-session fields retained when optional TP > 0
   fullPackSessionsPassed: number;
@@ -143,6 +146,11 @@ function didEncodedWin(code: number, exitDigit: number): boolean {
 
 function round2(val: number): number {
   return Math.round((val + Number.EPSILON) * 100) / 100;
+}
+
+function toLocalDayKey(epochSec: number): number {
+  const d = new Date(epochSec * 1000);
+  return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
 }
 
 function recoveryModeLabel(mode: BacktestRecoveryMode): string {
@@ -529,18 +537,22 @@ interface FastEvalOutput {
   resetCount: number;
   peakMartingaleLevel: number;
   maxDrawdown: number;
+  maxDailyDrawdown: number;
   status: BacktestRunnerState['status'];
   hitSl: boolean;
   hitCapital: boolean;
+  hitDailyDrawdown: boolean;
   fullPackSessionsPassed: number;
   fullPackSlHits: number;
   fullPackNetPnl: number;
   fullPackPeakConsec: number;
   fullPackPeakStake: number;
+  fullPackMaxDailyDrawdown: number;
 }
 
 function simulateFastOnSignals(params: {
   digits: Uint8Array;
+  dayKeys: Int32Array;
   signalCodes: Int8Array;
   matchReadyMasks?: Uint16Array;
   matchFallbackMasks?: Uint16Array;
@@ -550,6 +562,7 @@ function simulateFastOnSignals(params: {
 }): FastEvalOutput {
   const {
     digits,
+    dayKeys,
     signalCodes,
     matchReadyMasks,
     matchFallbackMasks,
@@ -571,12 +584,18 @@ function simulateFastOnSignals(params: {
   const shiftThreshold = Math.max(1, config.virtualShiftsThreshold || 2);
   const tpTarget = Math.max(0, constraints.takeProfit || 0);
   const slLimit = Math.max(0, constraints.stopLoss || 0);
+  const dailyDdLimit = Math.max(0, Number(constraints.maxDailyDrawdown) || 0);
   const startupCapital = Math.max(1, constraints.initialBalance || 1000);
 
   let balance = startupCapital;
   let netPnl = 0;
   let peakPnl = 0;
   let maxDrawdown = 0;
+  let curDayKey = -1;
+  let dayPnl = 0;
+  let dayPeakPnl = 0;
+  let maxDailyDrawdown = 0;
+  let fullPackMaxDailyDrawdown = 0;
   let wins = 0;
   let losses = 0;
   let virtualWins = 0;
@@ -605,6 +624,7 @@ function simulateFastOnSignals(params: {
   let openMask = 0;
   let openStake = 0;
   let openRatio = 0.95;
+  let openDayKey = 0;
   let openIsVirtual = false;
   let openIsHunter = false;
 
@@ -620,7 +640,8 @@ function simulateFastOnSignals(params: {
   const capturePrimary = (
     status: BacktestRunnerState['status'],
     hitSl: boolean,
-    hitCapital = false
+    hitCapital = false,
+    hitDailyDrawdown = false
   ) => {
     if (primarySnapshotCaptured) return;
     primarySnapshotCaptured = true;
@@ -637,14 +658,17 @@ function simulateFastOnSignals(params: {
       resetCount,
       peakMartingaleLevel,
       maxDrawdown,
+      maxDailyDrawdown,
       status,
       hitSl,
       hitCapital,
+      hitDailyDrawdown,
       fullPackSessionsPassed: 0,
       fullPackSlHits: hitSl ? 1 : 0,
       fullPackNetPnl: netPnl,
       fullPackPeakConsec: maxConsecutiveLosses,
       fullPackPeakStake: maxStake,
+      fullPackMaxDailyDrawdown: maxDailyDrawdown,
     };
   };
 
@@ -759,6 +783,27 @@ function simulateFastOnSignals(params: {
         if (netPnl > peakPnl) peakPnl = netPnl;
         const dd = round2(peakPnl - netPnl);
         if (dd > maxDrawdown) maxDrawdown = dd;
+
+        // Track intraday (local calendar day) peak-to-trough drawdown across the trade's entry day
+        if (openDayKey !== curDayKey) {
+          curDayKey = openDayKey;
+          dayPnl = 0;
+          dayPeakPnl = 0;
+        }
+        dayPnl = round2(dayPnl + batchProfit);
+        if (dayPnl > dayPeakPnl) dayPeakPnl = dayPnl;
+        const dayDd = round2(dayPeakPnl - dayPnl);
+        if (dayDd > maxDailyDrawdown) maxDailyDrawdown = dayDd;
+        if (dayDd > fullPackMaxDailyDrawdown) fullPackMaxDailyDrawdown = dayDd;
+        if (dailyDdLimit > 0 && dayDd >= dailyDdLimit) {
+          if (!primarySnapshotCaptured) {
+            capturePrimary('running', false, false, true);
+            return primaryOut!;
+          }
+          fullPackSlHits += 1;
+          fullPackNetPnl = round2(fullPackNetPnl + netPnl);
+          break;
+        }
 
         if (effectiveRecoveryMode === 'ratio_recovery') {
           ratioRecoveryState = stepRatioRecoveryState(ratioRecoveryState, {
@@ -1016,6 +1061,7 @@ function simulateFastOnSignals(params: {
         }
         openStake = nextStake;
         openRatio = ratio;
+        openDayKey = dayKeys[idx];
         openIsVirtual = nextTradeIsVirtual;
         openIsHunter = tradeIsHunter;
       }
@@ -1039,6 +1085,7 @@ function simulateFastOnSignals(params: {
     fullPackNetPnl,
     fullPackPeakConsec,
     fullPackPeakStake,
+    fullPackMaxDailyDrawdown,
   };
 }
 
@@ -1450,6 +1497,7 @@ export async function optimizeBacktestStrategyAsync(params: {
     discardedMaxStake: 0,
     discardedNegativePnl: 0,
     discardedProfitRange: 0,
+    discardedMaxDailyDrawdown: 0,
     discardedFullPackSl: 0,
   };
 
@@ -1581,11 +1629,15 @@ export async function optimizeBacktestStrategyAsync(params: {
     };
   }
 
-  // Precompute digits once
+  const dailyDdLimit = Math.max(0, Number(constraints.maxDailyDrawdown) || 0);
+
+  // Precompute digits and local calendar day keys once (matching computeDailyProfitBreakdown)
   const digits = new Uint8Array(totalTicks);
+  const dayKeys = new Int32Array(totalTicks);
   for (let i = 0; i < totalTicks; i++) {
     const d = getDigit(pack.quotes[i], pack.symbol);
     digits[i] = d >= 0 && d <= 9 ? d : 0;
+    dayKeys[i] = toLocalDayKey(pack.epochs[i]);
   }
 
   // Precompute payout ratio lookup table indexed by encoded signal
@@ -1952,6 +2004,13 @@ export async function optimizeBacktestStrategyAsync(params: {
       return { passedPrimary: false, passedFullPack: false, score: -Infinity };
     }
     if (
+      dailyDdLimit > 0 &&
+      (out.hitDailyDrawdown || out.maxDailyDrawdown >= dailyDdLimit)
+    ) {
+      stats.discardedMaxDailyDrawdown += 1;
+      return { passedPrimary: false, passedFullPack: false, score: -Infinity };
+    }
+    if (
       limitMode === 'consecutive' &&
       constraints.maxMartingaleAllowed > 0 &&
       out.maxConsecutiveLosses > constraints.maxMartingaleAllowed
@@ -1980,6 +2039,7 @@ export async function optimizeBacktestStrategyAsync(params: {
     const fullPackBreach =
       constraints.takeProfit > 0 &&
       (out.fullPackSlHits > 0 ||
+        (dailyDdLimit > 0 && out.fullPackMaxDailyDrawdown >= dailyDdLimit) ||
         (limitMode === 'consecutive' &&
           constraints.maxMartingaleAllowed > 0 &&
           out.fullPackPeakConsec > constraints.maxMartingaleAllowed) ||
@@ -2060,6 +2120,7 @@ export async function optimizeBacktestStrategyAsync(params: {
 
           const out = simulateFastOnSignals({
             digits,
+            dayKeys,
             signalCodes: preset.signalCodes,
             matchReadyMasks: preset.matchReadyMasks,
             matchFallbackMasks: preset.matchFallbackMasks,
@@ -2138,6 +2199,7 @@ export async function optimizeBacktestStrategyAsync(params: {
 
           const out = simulateFastOnSignals({
             digits,
+            dayKeys,
             signalCodes: preset.signalCodes,
             matchReadyMasks: preset.matchReadyMasks,
             matchFallbackMasks: preset.matchFallbackMasks,
@@ -2234,6 +2296,7 @@ export async function optimizeBacktestStrategyAsync(params: {
 
             const out = simulateFastOnSignals({
               digits,
+              dayKeys,
               signalCodes: preset.signalCodes,
               matchReadyMasks: preset.matchReadyMasks,
               matchFallbackMasks: preset.matchFallbackMasks,
@@ -2400,6 +2463,7 @@ export async function optimizeBacktestStrategyAsync(params: {
     const fullSafe =
       constraints.takeProfit === 0 ||
       (entry.out.fullPackSlHits === 0 &&
+        (dailyDdLimit <= 0 || entry.out.fullPackMaxDailyDrawdown < dailyDdLimit) &&
         (limitMode !== 'consecutive' ||
           constraints.maxMartingaleAllowed <= 0 ||
           entry.out.fullPackPeakConsec <= constraints.maxMartingaleAllowed) &&
@@ -2407,11 +2471,15 @@ export async function optimizeBacktestStrategyAsync(params: {
           constraints.maxStakeAllowed <= 0 ||
           entry.out.fullPackPeakStake <= constraints.maxStakeAllowed));
 
-    // Compute exact drawdown and peak martingale level directly from verified trades ledger,
+    // Compute exact overall & intraday daily drawdown and peak martingale level directly from verified trades ledger,
     // grouping simultaneous contracts that share the same tickIndex into a single round
     let exactRunningPnl = 0;
     let exactPeakPnl = 0;
     let exactMaxDrawdown = 0;
+    let exactCurDayKey = -1;
+    let exactDayPnl = 0;
+    let exactDayPeakPnl = 0;
+    let exactMaxDailyDrawdown = 0;
     let exactPeakMtgLevel = 0;
     let exactLossStreak = 0;
     let tIdx = st.trades.length - 1;
@@ -2422,6 +2490,7 @@ export async function optimizeBacktestStrategyAsync(params: {
         continue;
       }
       const batchTick = first.tickIndex;
+      const batchDayKey = toLocalDayKey(first.epoch);
       let batchAnyWon = false;
       let batchPnl = 0;
       let batchMtg = first.martingaleLevel;
@@ -2444,6 +2513,20 @@ export async function optimizeBacktestStrategyAsync(params: {
       if (exactRunningPnl > exactPeakPnl) exactPeakPnl = exactRunningPnl;
       const dd = round2(exactPeakPnl - exactRunningPnl);
       if (dd > exactMaxDrawdown) exactMaxDrawdown = dd;
+
+      if (batchDayKey !== exactCurDayKey) {
+        exactCurDayKey = batchDayKey;
+        exactDayPnl = 0;
+        exactDayPeakPnl = 0;
+      }
+      exactDayPnl = round2(exactDayPnl + batchPnl);
+      if (exactDayPnl > exactDayPeakPnl) exactDayPeakPnl = exactDayPnl;
+      const dayDd = round2(exactDayPeakPnl - exactDayPnl);
+      if (dayDd > exactMaxDailyDrawdown) exactMaxDailyDrawdown = dayDd;
+    }
+
+    if (dailyDdLimit > 0 && exactMaxDailyDrawdown >= dailyDdLimit) {
+      continue;
     }
 
     verifiedResults.push({
@@ -2470,6 +2553,7 @@ export async function optimizeBacktestStrategyAsync(params: {
           : entry.cfg.maxMartingale > 0),
       peakMartingaleLevel: Math.max(exactPeakMtgLevel, st.maxConsecutiveLosses),
       maxDrawdown: exactMaxDrawdown,
+      maxDailyDrawdown: exactMaxDailyDrawdown,
       status: st.status,
       fullPackSessionsPassed: entry.out.fullPackSessionsPassed,
       fullPackSlHits: entry.out.fullPackSlHits,

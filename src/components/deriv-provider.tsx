@@ -4,7 +4,7 @@
 import React, { createContext, useContext, useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import type { MarketSymbol, Tick, AuthState, TradeHistoryItem, StrategyType, StrategyParams, ExecutionSettings, BalanceOverride, RobotId, DerivContextType, SessionProtocolSettings, TotalPnlState, HistoricalAnalysisResult, SavedToken, DiscoveredPattern, PayoutChecklistEntry, PayoutChecklistSource, BacktestTickPack, BacktestSyncProgress } from '@/lib/deriv-types';
 import { getDigit, getMarketPrecision, settleSimulatedTrade, calculateSimulationProfit, TARGET_NET_YIELDS, calcPayoutRatioFromSettlement, formatContractLabel } from '@/lib/simulation-engine';
-import { DEFAULT_RATIO_RECOVERY_STATE, type RatioRecoveryState, calcAutoMartingaleLoss, calcMaxConsecutiveLosses, calcMaxConsecutiveWins, getAutoMartingaleNextStake, getContractYieldKey, getRatioRecoveryNextStake, stepRatioRecoveryState } from '@/lib/ratio-recovery';
+import { DEFAULT_RATIO_RECOVERY_STATE, type RatioRecoveryState, calcAutoMartingaleLoss, calcMaxConsecutiveLosses, calcMaxStake, getAutoMartingaleNextStake, getContractYieldKey, getRatioRecoveryNextStake, stepRatioRecoveryState } from '@/lib/ratio-recovery';
 import { analyzeMagicBox } from '@/lib/magic-box-engine';
 import { clearBacktestPackFromStore, getDerivVolatilityLimits, loadBacktestPackFromStore, saveBacktestPackToStore, scanPatternsFromPrices } from '@/lib/backtest-pack';
 import { executeDerivTrade, fetchDerivAccounts, requestDerivWsOtp } from '@/lib/deriv-client';
@@ -40,7 +40,7 @@ const DEFAULT_TOTAL_PNL_STATE: TotalPnlState = {
   tpHits: 0,
   slHits: 0,
   maxConsecutive: 0,
-  maxStreak: 0,
+  maxStake: 0,
   targetAmount: '',
   resetDurationMinutes: '5',
   resetEndsAt: null,
@@ -888,15 +888,15 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
 
       if (totalPnlStateRef.current.isEnabled) {
         const liveMaxConsec = calcMaxConsecutiveLosses(nextHistory);
-        const liveMaxStreak = calcMaxConsecutiveWins(nextHistory);
+        const liveMaxStake = calcMaxStake(nextHistory);
         if (
           liveMaxConsec > totalPnlStateRef.current.maxConsecutive ||
-          liveMaxStreak > totalPnlStateRef.current.maxStreak
+          liveMaxStake > totalPnlStateRef.current.maxStake
         ) {
           const updatedPnl: TotalPnlState = {
             ...totalPnlStateRef.current,
             maxConsecutive: Math.max(totalPnlStateRef.current.maxConsecutive, liveMaxConsec),
-            maxStreak: Math.max(totalPnlStateRef.current.maxStreak, liveMaxStreak),
+            maxStake: Math.max(totalPnlStateRef.current.maxStake, liveMaxStake),
           };
           totalPnlStateRef.current = updatedPnl;
           setTotalPnlState(updatedPnl);
@@ -1029,7 +1029,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       tpHits: 0,
       slHits: 0,
       maxConsecutive: 0,
-      maxStreak: 0,
+      maxStake: 0,
       resetEndsAt: null,
       resumeMonitoring: false,
       resumeMonitoringDex: false,
@@ -1279,17 +1279,17 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     }));
 
     const sessionMaxConsecutive = calcMaxConsecutiveLosses(settledHistory);
-    const sessionMaxStreak = calcMaxConsecutiveWins(settledHistory);
+    const sessionMaxStake = calcMaxStake(settledHistory);
     if (
       totalPnlStateRef.current.isEnabled &&
       pendingTrades.some(t => !t.is_virtual_trade) &&
       (sessionMaxConsecutive > totalPnlStateRef.current.maxConsecutive ||
-        sessionMaxStreak > totalPnlStateRef.current.maxStreak)
+        sessionMaxStake > totalPnlStateRef.current.maxStake)
     ) {
       const updatedMaxPnl: TotalPnlState = {
         ...totalPnlStateRef.current,
         maxConsecutive: Math.max(totalPnlStateRef.current.maxConsecutive, sessionMaxConsecutive),
-        maxStreak: Math.max(totalPnlStateRef.current.maxStreak, sessionMaxStreak),
+        maxStake: Math.max(totalPnlStateRef.current.maxStake, sessionMaxStake),
       };
       totalPnlStateRef.current = updatedMaxPnl;
       setTotalPnlState(updatedMaxPnl);
@@ -1511,7 +1511,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
           tpHits: prevPnlSnapshot.tpHits + (hitSl ? 0 : 1),
           slHits: prevPnlSnapshot.slHits + (hitSl ? 1 : 0),
           maxConsecutive: Math.max(prevPnlSnapshot.maxConsecutive, sessionMaxConsecutive),
-          maxStreak: Math.max(prevPnlSnapshot.maxStreak, sessionMaxStreak),
+          maxStake: Math.max(prevPnlSnapshot.maxStake, sessionMaxStake),
           resetEndsAt,
           resumeMonitoring: keepMonitoring,
           resumeMonitoringDex: keepMonitoringDex,
@@ -1624,7 +1624,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
           tpHits: prevPnl.tpHits + (hitTp ? 1 : 0),
           slHits: prevPnl.slHits + (hitSl ? 1 : 0),
           maxConsecutive: Math.max(prevPnl.maxConsecutive, sessionMaxConsecutive),
-          maxStreak: Math.max(prevPnl.maxStreak, sessionMaxStreak),
+          maxStake: Math.max(prevPnl.maxStake, sessionMaxStake),
           resetEndsAt: null,
           resumeMonitoring: false,
           resumeMonitoringDex: false,
@@ -4846,7 +4846,10 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
                 tpHits: Math.max(0, Math.floor(Number(parsedPnl.tpHits) || 0)),
                 slHits: Math.max(0, Math.floor(Number(parsedPnl.slHits) || 0)),
                 maxConsecutive: Math.max(0, Math.floor(Number(parsedPnl.maxConsecutive) || 0)),
-                maxStreak: Math.max(0, Math.floor(Number(parsedPnl.maxStreak) || 0)),
+                maxStake:
+                  Number.isFinite(Number(parsedPnl.maxStake)) && Number(parsedPnl.maxStake) > 0
+                    ? Math.round((Number(parsedPnl.maxStake) + Number.EPSILON) * 100) / 100
+                    : 0,
                 targetAmount: typeof parsedPnl.targetAmount === 'string' ? parsedPnl.targetAmount : '',
                 resetDurationMinutes:
                   typeof parsedPnl.resetDurationMinutes === 'string' && parsedPnl.resetDurationMinutes
@@ -6036,7 +6039,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         }
         toast({
           title: 'Total PnL Reset',
-          description: 'Total PnL, session count, and max consecutive have been reset to zero.',
+          description: 'Total PnL, session count, max consecutive, and max stake have been reset to zero.',
         });
       },
       completeTotalPnlResetCooldown,
