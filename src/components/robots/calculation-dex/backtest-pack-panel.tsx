@@ -43,6 +43,7 @@ import {
   type BacktestRunnerState,
   type BacktestStrategyId,
   computeBacktestAiGaps,
+  computeBacktestMatchMissingDigits,
   computeDailyProfitBreakdown,
   createInitialBacktestState,
   runFullBacktestAnalysisAsync,
@@ -55,6 +56,7 @@ import {
   type OptimizedCandidateResult,
   type OptimizerAiMode,
   type OptimizerResetMode,
+  type OptimizerScanDepth,
   optimizeBacktestStrategyAsync,
 } from '@/lib/backtest-optimizer';
 import { getMarketPrecision } from '@/lib/simulation-engine';
@@ -195,11 +197,14 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
         stake: Number.isFinite(stakeParsed) && stakeParsed >= 0.35 ? stakeParsed : 0.35,
         takeProfit: Number.isFinite(tpParsed) && tpParsed >= 0 ? tpParsed : 0,
         stopLoss: Number.isFinite(slParsed) && slParsed >= 0 ? slParsed : 0,
-        recoveryMode: executionSettings.isRatioRecoveryEnabled
-          ? 'ratio_recovery'
-          : executionSettings.isAutoMartingaleEnabled
-          ? 'auto_martingale'
-          : 'standard',
+        recoveryMode:
+          strategy === 'digit_match'
+            ? 'standard'
+            : executionSettings.isRatioRecoveryEnabled
+            ? 'ratio_recovery'
+            : executionSettings.isAutoMartingaleEnabled
+            ? 'auto_martingale'
+            : 'standard',
         martingaleMultiplier: Number.isFinite(mtgParsed) && mtgParsed >= 1 ? mtgParsed : 2.1,
         maxMartingale: parseIntClamped(executionSettings.maxMartingale, 0, 0, 50),
         maxMartingaleAction: executionSettings.maxMartingaleAction || 'reset',
@@ -217,6 +222,9 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
         barrier: parseIntClamped(overBarrierRaw, 4, 0, 8),
         underBarrier: parseIntClamped(strategyParams.underBarrier, 5, 1, 9),
         matchDigit: parseIntClamped(strategyParams.matchDigit, 0, 0, 9),
+        matchStrategy: strategyParams.matchStrategy === 'input' ? 'input' : 'scanner',
+        matchDigitsToAnalyze: parseIntClamped(executionSettings.digitsToAnalyze, 1, 1, 5),
+        matchTickSample: parseIntClamped(executionSettings.tickSample, 30, 1, 5000),
         dexTickCount: parseIntClamped(strategyParams.dexTickCount, 1000, 50, 5000),
         dexPatternMinLen: parseIntClamped(strategyParams.dexPatternMinLen, 2, 2, 7),
         dexPatternMaxLen: parseIntClamped(strategyParams.dexPatternMaxLen, 4, 2, 8),
@@ -273,6 +281,9 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
       maxStakeAllowed: safeStakeLimit,
       maxLimitMode: initialCfg.maxLimitMode ?? 'consecutive',
       resetMode: 'both',
+      scanDepth: 'balanced',
+      stdMultMin: initialCfg.strategy === 'digit_match' ? 1.0 : 1.5,
+      stdMultMax: initialCfg.strategy === 'digit_match' ? 2.4 : 2.5,
       profitRangeMin: 0,
       profitRangeMax: 0,
       aiScannerMode: initialCfg.aiScannerMode || 'over_under',
@@ -282,6 +293,10 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
       aiWindowMax: 30,
       aiMissingMin: 1,
       aiMissingMax: 5,
+      matchDigitsMin: 1,
+      matchDigitsMax: 3,
+      matchSampleMin: 15,
+      matchSampleMax: 60,
     };
   });
   const [isOptimizing, setIsOptimizing] = useState(false);
@@ -653,12 +668,16 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
           ? { magicMultiMarketEnabled: false }
           : {}),
         ...(c.strategy === 'digit_match'
-          ? {
-              matchStrategy: 'input' as const,
-              matchEntryDigits: String(c.matchDigit),
-              matchDigitsToTrade: String(c.matchDigit),
-              matchEntryCount: '1',
-            }
+          ? (c.matchStrategy ?? 'scanner') === 'scanner'
+            ? {
+                matchStrategy: 'scanner' as const,
+              }
+            : {
+                matchStrategy: 'input' as const,
+                matchEntryDigits: String(c.matchDigit),
+                matchDigitsToTrade: String(c.matchDigit),
+                matchEntryCount: '1',
+              }
           : {}),
       });
       setExecutionSettings({
@@ -671,8 +690,10 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
         maxMartingale: String(c.maxMartingale),
         maxStakeLimit: String(c.maxStakeLimit ?? 0),
         maxMartingaleAction: c.maxMartingaleAction,
-        isAutoMartingaleEnabled: c.recoveryMode === 'auto_martingale',
-        isRatioRecoveryEnabled: c.recoveryMode === 'ratio_recovery',
+        isAutoMartingaleEnabled:
+          c.strategy === 'digit_match' ? false : c.recoveryMode === 'auto_martingale',
+        isRatioRecoveryEnabled:
+          c.strategy === 'digit_match' ? false : c.recoveryMode === 'ratio_recovery',
         ratioConsecutivesToSwitch: String(c.ratioConsecutivesToSwitch),
         ratioStepRecovery: String(c.ratioStepRecovery),
         isLossHookEnabled: c.isLossHookEnabled,
@@ -681,7 +702,12 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
         virtualShifts: String(c.virtualShiftsThreshold),
         isHunterCountEnabled: c.isHunterCountEnabled,
         hunterCount: String(c.hunterCountLimit),
-        tickSample: String(c.aiTickSample),
+        tickSample: String(
+          c.strategy === 'digit_match' ? c.matchTickSample ?? 30 : c.aiTickSample
+        ),
+        ...(c.strategy === 'digit_match'
+          ? { digitsToAnalyze: String(c.matchDigitsToAnalyze ?? 1) }
+          : {}),
         consecutiveCount: String(c.streakTarget),
       });
       setIsHunterEnabled(c.isHunterEnabled);
@@ -775,7 +801,12 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
   }, [config]);
 
   const updateConfig = useCallback(<K extends keyof BacktestConfig>(key: K, value: BacktestConfig[K]) => {
-    setConfig((prev) => ({ ...prev, [key]: value }));
+    setConfig((prev) => {
+      if (key === 'recoveryMode' && prev.strategy === 'digit_match' && value !== 'standard') {
+        return { ...prev, recoveryMode: 'standard' };
+      }
+      return { ...prev, [key]: value };
+    });
     if (key === 'initialBalance') {
       const nextBal = Number(value);
       if (Number.isFinite(nextBal) && nextBal >= 0) {
@@ -801,10 +832,19 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
           : nextStrategy === 'dex_over_under'
           ? parseIntClamped(strategyParams.dexBarrier, prev.barrier, 0, 8)
           : prev.barrier;
+        const isMatch = nextStrategy === 'digit_match';
         return {
           ...prev,
           strategy: nextStrategy,
           barrier: nextBarrier,
+          ...(isMatch
+            ? {
+                recoveryMode: 'standard' as const,
+                matchStrategy: prev.matchStrategy ?? 'scanner',
+                matchDigitsToAnalyze: prev.matchDigitsToAnalyze ?? 1,
+                matchTickSample: prev.matchTickSample ?? 30,
+              }
+            : {}),
         };
       });
       setRunner((prev) => ({
@@ -882,6 +922,28 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
     config.underBarrier,
   ]);
 
+  const liveMatchScanner = useMemo(() => {
+    const sampleSize = Math.max(1, Math.min(5000, config.matchTickSample ?? 30));
+    const analyzeCount = Math.max(1, Math.min(5, config.matchDigitsToAnalyze ?? 1));
+    if (!backtestPack || runner.cursor <= 0 || config.strategy !== 'digit_match') {
+      return {
+        counts: Array(10).fill(0) as number[],
+        missing: [] as number[],
+        targets: [] as number[],
+        ready: false,
+        sampleSize,
+        analyzeCount,
+      };
+    }
+    return computeBacktestMatchMissingDigits(runner.cursor - 1, backtestPack, config);
+  }, [
+    backtestPack,
+    runner.cursor,
+    config.strategy,
+    config.matchTickSample,
+    config.matchDigitsToAnalyze,
+  ]);
+
   const activeStrategyInfo = BACKTEST_STRATEGIES.find((s) => s.id === config.strategy);
   const displayPayoutContract = useMemo(() => {
     switch (config.strategy) {
@@ -903,6 +965,12 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
           ratio: getContractYield('over', config.barrier),
         };
       case 'digit_match':
+        if ((config.matchStrategy ?? 'scanner') === 'scanner') {
+          return {
+            label: `MATCH (x${config.matchDigitsToAnalyze ?? 1})`,
+            ratio: getContractYield('match', 0),
+          };
+        }
         return {
           label: `MATCH ${config.matchDigit}`,
           ratio: getContractYield('match', config.matchDigit),
@@ -919,6 +987,8 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
     config.barrier,
     config.underBarrier,
     config.matchDigit,
+    config.matchStrategy,
+    config.matchDigitsToAnalyze,
     getContractYield,
   ]);
 
@@ -1579,6 +1649,98 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                       </div>
                     </div>
 
+                    {/* Scan Depth & Incremental Multiplier (+0.1 step) Controls */}
+                    <div className="grid grid-cols-1 md:grid-cols-12 gap-3 pt-3 border-t border-white/10">
+                      <div className="space-y-1 md:col-span-5">
+                        <Label className="text-[11px] text-muted-foreground">
+                          Scan Mode (Permutation Depth)
+                        </Label>
+                        <Select
+                          disabled={isOptimizing}
+                          value={optConstraints.scanDepth ?? 'balanced'}
+                          onValueChange={(v) =>
+                            setOptConstraints((prev) => ({
+                              ...prev,
+                              scanDepth: v as OptimizerScanDepth,
+                            }))
+                          }
+                        >
+                          <SelectTrigger className="h-9 text-xs font-semibold bg-card border-white/10">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="balanced" className="text-xs">
+                              Balanced · All Presets + Deep +0.1/+1 (Top 16)
+                            </SelectItem>
+                            <SelectItem value="exhaustive" className="text-xs">
+                              Exhaustive · Every Single Combination (Zero Skip)
+                            </SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+
+                      <div className="space-y-1 md:col-span-4">
+                        <Label
+                          className="text-[11px] text-muted-foreground"
+                          title="Steps Standard Martingale multiplier by +0.1 one at a time from Min to Max."
+                        >
+                          Std. Multiplier Range (+0.1 step)
+                        </Label>
+                        <div className="flex items-center gap-2">
+                          <Input
+                            type="number"
+                            min="1"
+                            max="5"
+                            step="0.1"
+                            disabled={isOptimizing}
+                            value={optConstraints.stdMultMin ?? (optConstraints.strategy === 'digit_match' ? 1.0 : 1.5)}
+                            onChange={(e) =>
+                              setOptConstraints((prev) => {
+                                const raw = parseFloat(e.target.value || '1');
+                                const minVal = Number.isFinite(raw) ? Math.max(1, Math.min(5, Math.round(raw * 10) / 10)) : 1.0;
+                                const curMax = prev.stdMultMax ?? 2.5;
+                                return {
+                                  ...prev,
+                                  stdMultMin: minVal,
+                                  stdMultMax: Math.max(minVal, curMax),
+                                };
+                              })
+                            }
+                            className="h-9 text-xs font-code tabular-nums bg-card border-white/10"
+                          />
+                          <span className="text-xs text-muted-foreground shrink-0">to</span>
+                          <Input
+                            type="number"
+                            min="1"
+                            max="5"
+                            step="0.1"
+                            disabled={isOptimizing}
+                            value={optConstraints.stdMultMax ?? (optConstraints.strategy === 'digit_match' ? 2.4 : 2.5)}
+                            onChange={(e) =>
+                              setOptConstraints((prev) => {
+                                const raw = parseFloat(e.target.value || '2.5');
+                                const curMin = prev.stdMultMin ?? 1.0;
+                                const maxVal = Number.isFinite(raw) ? Math.max(curMin, Math.min(5, Math.round(raw * 10) / 10)) : Math.max(curMin, 2.5);
+                                return {
+                                  ...prev,
+                                  stdMultMax: maxVal,
+                                };
+                              })
+                            }
+                            className="h-9 text-xs font-code tabular-nums bg-card border-white/10"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex items-end md:col-span-3">
+                        <p className="text-[11px] text-muted-foreground leading-snug pb-1">
+                          {(optConstraints.scanDepth ?? 'balanced') === 'exhaustive'
+                            ? 'Tests every combination one by one across Virtual Hook, Virtual Shift, Hunter & Reset. May take longer on large packs.'
+                            : 'Scans every signal preset, then sweeps +0.1 multiplier and +1 Ratio/Virtual/Hunter steps on the top 16 per mode.'}
+                        </p>
+                      </div>
+                    </div>
+
                     {/* AI Trade Specific Mode, Barriers & +1 Sweep Ranges */}
                     {optConstraints.strategy === 'ai_trade' && (
                       <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 pt-3 border-t border-white/10">
@@ -1779,6 +1941,114 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                       </div>
                     )}
 
+                    {/* Digit Match · Missing Digit Scanner Optimization Ranges */}
+                    {optConstraints.strategy === 'digit_match' && (
+                      <div className="space-y-2.5 pt-3 border-t border-white/10">
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                          <div className="space-y-1">
+                            <Label className="text-[11px] text-muted-foreground">
+                              Digits to Analyze Min
+                            </Label>
+                            <Input
+                              type="number"
+                              min="1"
+                              max="5"
+                              disabled={isOptimizing}
+                              value={optConstraints.matchDigitsMin ?? 1}
+                              onChange={(e) =>
+                                setOptConstraints((prev) => {
+                                  const minVal = parseIntClamped(e.target.value, 1, 1, 5);
+                                  return {
+                                    ...prev,
+                                    matchDigitsMin: minVal,
+                                    matchDigitsMax: Math.max(minVal, prev.matchDigitsMax ?? 3),
+                                  };
+                                })
+                              }
+                              className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                            />
+                          </div>
+
+                          <div className="space-y-1">
+                            <Label className="text-[11px] text-muted-foreground">
+                              Digits to Analyze Max
+                            </Label>
+                            <Input
+                              type="number"
+                              min="1"
+                              max="5"
+                              disabled={isOptimizing}
+                              value={optConstraints.matchDigitsMax ?? 3}
+                              onChange={(e) =>
+                                setOptConstraints((prev) => ({
+                                  ...prev,
+                                  matchDigitsMax: parseIntClamped(
+                                    e.target.value,
+                                    3,
+                                    prev.matchDigitsMin ?? 1,
+                                    5
+                                  ),
+                                }))
+                              }
+                              className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                            />
+                          </div>
+
+                          <div className="space-y-1">
+                            <Label className="text-[11px] text-muted-foreground">
+                              Tick Sample Min
+                            </Label>
+                            <Input
+                              type="number"
+                              min="5"
+                              max="500"
+                              disabled={isOptimizing}
+                              value={optConstraints.matchSampleMin ?? 15}
+                              onChange={(e) =>
+                                setOptConstraints((prev) => {
+                                  const minVal = parseIntClamped(e.target.value, 15, 5, 500);
+                                  return {
+                                    ...prev,
+                                    matchSampleMin: minVal,
+                                    matchSampleMax: Math.max(minVal, prev.matchSampleMax ?? 60),
+                                  };
+                                })
+                              }
+                              className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                            />
+                          </div>
+
+                          <div className="space-y-1">
+                            <Label className="text-[11px] text-muted-foreground">
+                              Tick Sample Max
+                            </Label>
+                            <Input
+                              type="number"
+                              min="5"
+                              max="500"
+                              disabled={isOptimizing}
+                              value={optConstraints.matchSampleMax ?? 60}
+                              onChange={(e) =>
+                                setOptConstraints((prev) => ({
+                                  ...prev,
+                                  matchSampleMax: parseIntClamped(
+                                    e.target.value,
+                                    60,
+                                    prev.matchSampleMin ?? 15,
+                                    500
+                                  ),
+                                }))
+                              }
+                              className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                            />
+                          </div>
+                        </div>
+                        <p className="text-[11px] text-primary/90 leading-snug">
+                          Missing Digit Scanner optimizer sweeps <span className="font-semibold">Digits to Analyze</span> and <span className="font-semibold">Tick Sample Size</span> using <span className="font-semibold">Standard Martingale</span> (multiplier sweep) + <span className="font-semibold">Hunter Protocol</span> only. Auto Martingale and Ratio Recovery are disabled for Digit Match.
+                        </p>
+                      </div>
+                    )}
+
                     <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                       <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground font-code tabular-nums">
                         <span>
@@ -1867,9 +2137,9 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                             {optProgress.label}
                           </span>
                           <span className="text-muted-foreground font-semibold">
-                            {optProgress.testedCount.toLocaleString()} tested ·{' '}
+                            {optProgress.testedCount.toLocaleString()} / {optProgress.totalCount.toLocaleString()} tested ·{' '}
                             <span className="text-green-400">
-                              {optProgress.passedCount} passed
+                              {optProgress.passedCount.toLocaleString()} passed
                             </span>
                             {optProgress.bestNetPnl !== null && (
                               <span className="text-primary ml-2">
@@ -1878,6 +2148,11 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                             )}
                           </span>
                         </div>
+                        {optProgress.currentCombo && (
+                          <div className="text-[11px] font-code text-muted-foreground truncate">
+                            Testing: <span className="text-foreground/90">{optProgress.currentCombo}</span>
+                          </div>
+                        )}
                         <Progress value={optProgress.percent} className="h-1.5" />
                       </div>
                     )}
@@ -1970,7 +2245,14 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                      <div
+                        className={cn(
+                          'grid gap-2',
+                          optSummary.modeSummaries.length === 1
+                            ? 'grid-cols-1'
+                            : 'grid-cols-1 md:grid-cols-3'
+                        )}
+                      >
                         {optSummary.modeSummaries.map((ms) => (
                           <div
                             key={ms.mode}
@@ -2509,7 +2791,9 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                           config.strategy === 'over_under_dominance'
                             ? d > config.barrier
                             : config.strategy === 'digit_match'
-                            ? d === config.matchDigit
+                            ? (config.matchStrategy ?? 'scanner') === 'scanner'
+                              ? liveMatchScanner.targets.includes(d)
+                              : d === config.matchDigit
                             : d % 2 === 0;
                         return (
                           <div
@@ -2606,6 +2890,68 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                             </span>
                           )}
                         </div>
+                      </div>
+                    </div>
+                  ) : config.strategy === 'digit_match' &&
+                    (config.matchStrategy ?? 'scanner') === 'scanner' ? (
+                    <div className="rounded-xl border border-white/10 bg-background/70 p-3.5 space-y-3">
+                      <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2">
+                        <span className="text-xs font-semibold text-foreground">
+                          Missing Digit Scanner
+                        </span>
+                        <span className="text-[11px] font-code tabular-nums text-muted-foreground">
+                          {runner.cursor < liveMatchScanner.sampleSize
+                            ? `${runner.cursor}/${liveMatchScanner.sampleSize} ticks`
+                            : `Last ${liveMatchScanner.sampleSize} ticks`}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-bold text-primary uppercase flex items-center gap-1.5">
+                          <Search className="w-3 h-3" />
+                          Target Digits ({liveMatchScanner.analyzeCount})
+                        </span>
+                        <span
+                          className={cn(
+                            'font-code tabular-nums font-bold px-1.5 py-0.5 rounded border',
+                            liveMatchScanner.ready
+                              ? 'border-green-500/30 bg-green-500/10 text-green-400'
+                              : 'border-white/10 bg-white/5 text-muted-foreground'
+                          )}
+                        >
+                          {liveMatchScanner.ready
+                            ? `READY (${liveMatchScanner.missing.length})`
+                            : `MISSING: ${liveMatchScanner.missing.length} / ${liveMatchScanner.analyzeCount}`}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5 min-h-10 p-2 bg-card/70 rounded-lg border border-white/10">
+                        {runner.cursor < liveMatchScanner.sampleSize ? (
+                          <span className="text-[11px] text-muted-foreground">
+                            Collecting {liveMatchScanner.sampleSize}-tick sample ({runner.cursor}/{liveMatchScanner.sampleSize})...
+                          </span>
+                        ) : liveMatchScanner.missing.length > 0 ? (
+                          liveMatchScanner.missing.map((d) => {
+                            const isSelected = liveMatchScanner.targets.includes(d);
+                            return (
+                              <span
+                                key={d}
+                                className={cn(
+                                  'w-7 h-7 rounded flex items-center justify-center font-code font-bold text-xs border tabular-nums',
+                                  isSelected
+                                    ? 'bg-primary/20 text-primary border-primary/40'
+                                    : 'bg-white/5 text-muted-foreground border-white/10'
+                                )}
+                              >
+                                {d}
+                              </span>
+                            );
+                          })
+                        ) : (
+                          <span className="text-[11px] text-muted-foreground">
+                            No missing digits in last {liveMatchScanner.sampleSize} ticks...
+                          </span>
+                        )}
                       </div>
                     </div>
                   ) : (
@@ -3005,22 +3351,92 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                       )}
 
                       {config.strategy === 'digit_match' && (
-                        <div className="space-y-1">
-                          <Label className="text-[10px] text-muted-foreground">Match Digit</Label>
-                          <Input
-                            type="number"
-                            min="0"
-                            max="9"
-                            value={config.matchDigit}
-                            onChange={(e) =>
-                              updateConfig(
-                                'matchDigit',
-                                Math.max(0, Math.min(9, parseInt(e.target.value || '0', 10) || 0))
-                              )
-                            }
-                            className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
-                          />
-                        </div>
+                        <>
+                          <div className="space-y-1">
+                            <Label className="text-[10px] text-muted-foreground">
+                              Execution Strategy
+                            </Label>
+                            <Select
+                              value={config.matchStrategy ?? 'scanner'}
+                              onValueChange={(v) =>
+                                updateConfig('matchStrategy', v as 'scanner' | 'input')
+                              }
+                            >
+                              <SelectTrigger className="h-8 text-xs bg-card border-white/10">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="scanner" className="text-xs">
+                                  Missing Digit Scanner
+                                </SelectItem>
+                                <SelectItem value="input" className="text-xs">
+                                  Input / Single Digit
+                                </SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </div>
+
+                          {(config.matchStrategy ?? 'scanner') === 'scanner' ? (
+                            <>
+                              <div className="space-y-1">
+                                <Label className="text-[10px] text-muted-foreground">
+                                  Digits to Analyze
+                                </Label>
+                                <Input
+                                  type="number"
+                                  min="1"
+                                  max="5"
+                                  value={config.matchDigitsToAnalyze ?? 1}
+                                  onChange={(e) =>
+                                    updateConfig(
+                                      'matchDigitsToAnalyze',
+                                      parseIntClamped(e.target.value, 1, 1, 5)
+                                    )
+                                  }
+                                  className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                                />
+                              </div>
+
+                              <div className="space-y-1">
+                                <Label className="text-[10px] text-muted-foreground">
+                                  Tick Sample Size
+                                </Label>
+                                <Input
+                                  type="number"
+                                  min="1"
+                                  max="5000"
+                                  value={config.matchTickSample ?? 30}
+                                  onChange={(e) =>
+                                    updateConfig(
+                                      'matchTickSample',
+                                      parseIntClamped(e.target.value, 30, 1, 5000)
+                                    )
+                                  }
+                                  className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                                />
+                              </div>
+                            </>
+                          ) : (
+                            <div className="space-y-1">
+                              <Label className="text-[10px] text-muted-foreground">
+                                Match Digit
+                              </Label>
+                              <Input
+                                type="number"
+                                min="0"
+                                max="9"
+                                value={config.matchDigit}
+                                onChange={(e) =>
+                                  updateConfig(
+                                    'matchDigit',
+                                    Math.max(0, Math.min(9, parseInt(e.target.value || '0', 10) || 0))
+                                  )
+                                }
+                                className="h-8 text-xs font-code tabular-nums bg-card border-white/10"
+                              />
+                            </div>
+                          )}
+                        </>
                       )}
 
                       {config.strategy === 'continuity' && (
@@ -3212,7 +3628,10 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                       <div className="space-y-1">
                         <Label className="text-[10px] text-muted-foreground">Recovery Mode</Label>
                         <Select
-                          value={config.recoveryMode}
+                          disabled={config.strategy === 'digit_match'}
+                          value={
+                            config.strategy === 'digit_match' ? 'standard' : config.recoveryMode
+                          }
                           onValueChange={(v) =>
                             updateConfig('recoveryMode', v as BacktestRecoveryMode)
                           }
@@ -3224,23 +3643,33 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                             <SelectItem value="standard" className="text-xs">
                               Standard Martingale
                             </SelectItem>
-                            <SelectItem value="auto_martingale" className="text-xs">
-                              Auto Martingale
-                            </SelectItem>
-                            <SelectItem value="ratio_recovery" className="text-xs">
-                              Ratio Recovery
-                            </SelectItem>
+                            {config.strategy !== 'digit_match' && (
+                              <>
+                                <SelectItem value="auto_martingale" className="text-xs">
+                                  Auto Martingale
+                                </SelectItem>
+                                <SelectItem value="ratio_recovery" className="text-xs">
+                                  Ratio Recovery
+                                </SelectItem>
+                              </>
+                            )}
                           </SelectContent>
                         </Select>
+                        {config.strategy === 'digit_match' && (
+                          <span className="text-[9px] text-muted-foreground block leading-tight">
+                            Standard MTG only for Digit Match
+                          </span>
+                        )}
                       </div>
 
-                      {config.recoveryMode === 'standard' && (
+                      {(config.recoveryMode === 'standard' ||
+                        config.strategy === 'digit_match') && (
                         <div className="space-y-1">
                           <Label className="text-[10px] text-muted-foreground">Multiplier</Label>
                           <Input
                             type="number"
                             min="1"
-                            step="0.1"
+                            step="0.05"
                             value={config.martingaleMultiplier}
                             onChange={(e) =>
                               updateConfig(
@@ -3742,12 +4171,18 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                       {runner.openTrade && (
                         <div className="px-3 py-1.5 border-b border-white/10 bg-primary/10 flex items-center justify-between text-xs shrink-0">
                           <span className="font-semibold text-primary">
-                            OPEN · {formatTradeType(runner.openTrade.type, runner.openTrade.barrier)}
+                            OPEN ·{' '}
+                            {runner.openTrades && runner.openTrades.length > 1
+                              ? `MATCH [${runner.openTrades.map((t) => t.barrier).join(', ')}]`
+                              : formatTradeType(runner.openTrade.type, runner.openTrade.barrier)}
                             {runner.openTrade.isVirtual ? ' · VIRT' : ''}
                             {runner.openTrade.isHunter ? ' · HNT' : ''}
                           </span>
                           <span className="font-code tabular-nums text-foreground font-bold">
-                            Digit {runner.openTrade.entryDigit} · ${runner.openTrade.stake.toFixed(2)}
+                            Digit {runner.openTrade.entryDigit} ·{' '}
+                            {runner.openTrades && runner.openTrades.length > 1
+                              ? `${runner.openTrades.length}× $${runner.openTrade.stake.toFixed(2)}`
+                              : `$${runner.openTrade.stake.toFixed(2)}`}
                           </span>
                         </div>
                       )}

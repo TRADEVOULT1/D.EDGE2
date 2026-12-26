@@ -54,6 +54,9 @@ export interface BacktestConfig {
   barrier: number;
   underBarrier: number;
   matchDigit: number;
+  matchStrategy?: 'scanner' | 'input';
+  matchDigitsToAnalyze?: number;
+  matchTickSample?: number;
   dexTickCount: number;
   dexPatternMinLen: number;
   dexPatternMaxLen: number;
@@ -111,12 +114,14 @@ export interface BacktestRunnerState {
   isHunterActive: boolean;
   hunterStrikeCount: number;
   lastHunterTrade: { type: 'even' | 'odd' | 'over' | 'under' | 'match'; barrier?: number } | null;
+  lastHunterMatchTargets?: number[];
   isVirtualShifted: boolean;
   consecutiveRealLosses: number;
   consecutiveVirtualLosses: number;
   isHuntingInReal: boolean;
   ratioRecoveryState: RatioRecoveryState;
   openTrade: BacktestTradeRecord | null;
+  openTrades?: BacktestTradeRecord[];
   trades: BacktestTradeRecord[];
   discoveredPatterns: DiscoveredPattern[];
   lastPatternScanAtCursor: number;
@@ -189,12 +194,14 @@ export function createInitialBacktestState(initialBalance: number): BacktestRunn
     isHunterActive: false,
     hunterStrikeCount: 0,
     lastHunterTrade: null,
+    lastHunterMatchTargets: [],
     isVirtualShifted: false,
     consecutiveRealLosses: 0,
     consecutiveVirtualLosses: 0,
     isHuntingInReal: false,
     ratioRecoveryState: { ...DEFAULT_RATIO_RECOVERY_STATE },
     openTrade: null,
+    openTrades: [],
     trades: [],
     discoveredPatterns: [],
     lastPatternScanAtCursor: -1,
@@ -273,6 +280,43 @@ export function computeBacktestAiGaps(
   return {
     over: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].filter((d) => d > safeBarrier && counts[d] === 0),
     under: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].filter((d) => d < safeUnder && counts[d] === 0),
+  };
+}
+
+export function computeBacktestMatchMissingDigits(
+  idx: number,
+  pack: BacktestTickPack,
+  config: BacktestConfig
+): { counts: number[]; missing: number[]; targets: number[]; ready: boolean; sampleSize: number; analyzeCount: number } {
+  const sampleSize = Math.max(1, Math.min(5000, config.matchTickSample ?? 30));
+  const analyzeCount = Math.max(1, Math.min(5, config.matchDigitsToAnalyze ?? 1));
+  const counts = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  if (idx < 0 || idx >= pack.tickCount) {
+    return { counts, missing: [], targets: [], ready: false, sampleSize, analyzeCount };
+  }
+  const start = Math.max(0, idx - sampleSize + 1);
+  const symbol = pack.symbol;
+  for (let j = start; j <= idx; j++) {
+    const d = getDigit(pack.quotes[j], symbol);
+    if (!Number.isNaN(d) && d >= 0 && d <= 9) {
+      counts[d]++;
+    }
+  }
+  if (idx + 1 < sampleSize) {
+    return { counts, missing: [], targets: [], ready: false, sampleSize, analyzeCount };
+  }
+  const missing: number[] = [];
+  for (let d = 0; d <= 9; d++) {
+    if (counts[d] === 0) missing.push(d);
+  }
+  const ready = missing.length >= analyzeCount;
+  return {
+    counts,
+    missing,
+    targets: ready ? missing.slice(0, analyzeCount) : [],
+    ready,
+    sampleSize,
+    analyzeCount,
   };
 }
 
@@ -418,6 +462,7 @@ export function stepBacktestRunner(
   let isHunterActive = prev.isHunterActive;
   let hunterStrikeCount = prev.hunterStrikeCount;
   let lastHunterTrade = prev.lastHunterTrade;
+  let lastHunterMatchTargets = prev.lastHunterMatchTargets ?? [];
   let isVirtualShifted = prev.isVirtualShifted;
   let consecutiveRealLosses = prev.consecutiveRealLosses;
   let consecutiveVirtualLosses = prev.consecutiveVirtualLosses;
@@ -425,54 +470,79 @@ export function stepBacktestRunner(
   let ratioRecoveryState = prev.ratioRecoveryState;
   let trades = prev.trades;
   let openTrade: BacktestTradeRecord | null = null;
+  let openTrades: BacktestTradeRecord[] = [];
   let nextStatus: BacktestStatus = prev.status;
   let stopReason = prev.stopReason;
   let hunterPausedThisTick = false;
   let aiLastSignalKey = prev.aiLastSignalKey;
 
-  // 1. Settle previous tick's open contract against this tick's digit
-  if (prev.openTrade) {
-    const settling = prev.openTrade;
-    const won = didTradeWin(settling, digit, config);
-    const tradeProfit = won
-      ? round2(settling.stake * settling.payoutRatioUsed)
-      : round2(-settling.stake);
+  const isDigitMatch = config.strategy === 'digit_match';
+  const effectiveRecoveryMode: BacktestRecoveryMode = isDigitMatch ? 'standard' : config.recoveryMode;
 
-    const settledTrade: BacktestTradeRecord = {
-      ...settling,
-      status: won ? 'won' : 'lost',
-      exitDigit: digit,
-      profit: tradeProfit,
-    };
+  // 1. Settle previous tick's open contract(s) against this tick's digit
+  const pendingBatch: BacktestTradeRecord[] =
+    prev.openTrades && prev.openTrades.length > 0
+      ? prev.openTrades
+      : prev.openTrade
+      ? [prev.openTrade]
+      : [];
 
-    trades = [settledTrade, ...trades.slice(0, 24999)];
+  if (pendingBatch.length > 0) {
+    let anyWon = false;
+    let batchProfit = 0;
+    const isBatchVirtual = pendingBatch[0].isVirtual;
+    const firstSettling = pendingBatch[0];
+    const settledBatch: BacktestTradeRecord[] = [];
 
-    if (settling.isVirtual) {
-      if (won) {
-        virtualWins += 1;
+    for (let bi = 0; bi < pendingBatch.length; bi++) {
+      const settling = pendingBatch[bi];
+      const won = didTradeWin(settling, digit, config);
+      const tradeProfit = won
+        ? round2(settling.stake * settling.payoutRatioUsed)
+        : round2(-settling.stake);
+
+      if (won) anyWon = true;
+      batchProfit = round2(batchProfit + tradeProfit);
+
+      const settledTrade: BacktestTradeRecord = {
+        ...settling,
+        status: won ? 'won' : 'lost',
+        exitDigit: digit,
+        profit: tradeProfit,
+      };
+      settledBatch.push(settledTrade);
+
+      if (!settling.isVirtual) {
+        if (settling.stake > maxStake) {
+          maxStake = settling.stake;
+        }
+        if (won) wins += 1;
+        else losses += 1;
+      } else {
+        if (won) virtualWins += 1;
+        else virtualLosses += 1;
+      }
+    }
+
+    trades = [...settledBatch.slice().reverse(), ...trades.slice(0, Math.max(0, 25000 - settledBatch.length))];
+
+    if (isBatchVirtual) {
+      if (anyWon) {
         if (config.isLossHookEnabled) {
           consecutiveVirtualLosses = 0;
         } else {
           isVirtualShifted = false;
           consecutiveRealLosses = 0;
         }
-      } else {
-        virtualLosses += 1;
-        if (config.isLossHookEnabled) {
-          consecutiveVirtualLosses += 1;
-          const hookThreshold = Math.max(1, config.lossHookThreshold || 1);
-          if (consecutiveVirtualLosses >= hookThreshold) {
-            isHuntingInReal = true;
-          }
+      } else if (config.isLossHookEnabled) {
+        consecutiveVirtualLosses += 1;
+        const hookThreshold = Math.max(1, config.lossHookThreshold || 1);
+        if (consecutiveVirtualLosses >= hookThreshold) {
+          isHuntingInReal = true;
         }
       }
     } else {
-      if (settling.stake > maxStake) {
-        maxStake = settling.stake;
-      }
-
-      if (won) {
-        wins += 1;
+      if (anyWon) {
         currentLossStreak = 0;
         currentStreakLossAmount = 0;
         martingaleLevel = 0;
@@ -482,8 +552,7 @@ export function stepBacktestRunner(
           consecutiveVirtualLosses = 0;
         }
       } else {
-        losses += 1;
-        const lossAmt = Math.abs(tradeProfit);
+        const lossAmt = Math.abs(batchProfit);
         currentLossStreak += 1;
         currentStreakLossAmount = round2(currentStreakLossAmount + lossAmt);
         if (currentLossStreak > maxConsecutiveLosses) {
@@ -495,9 +564,7 @@ export function stepBacktestRunner(
 
         martingaleLevel += 1;
 
-        const isDexStrategy =
-          config.strategy === 'dex_even_odd' || config.strategy === 'dex_over_under';
-        if (!config.isLossHookEnabled && isDexStrategy && config.isVirtualShiftsEnabled) {
+        if (!config.isLossHookEnabled && config.isVirtualShiftsEnabled) {
           consecutiveRealLosses += 1;
           const shiftThreshold = Math.max(1, config.virtualShiftsThreshold || 2);
           if (consecutiveRealLosses >= shiftThreshold) {
@@ -507,14 +574,16 @@ export function stepBacktestRunner(
         }
       }
 
-      balance = round2(balance + tradeProfit);
-      netPnl = round2(netPnl + tradeProfit);
+      balance = round2(balance + batchProfit);
+      netPnl = round2(netPnl + batchProfit);
 
-      if (config.recoveryMode === 'ratio_recovery') {
+      if (effectiveRecoveryMode === 'ratio_recovery') {
+        const ratioWon = pendingBatch.length === 1 ? anyWon : batchProfit >= 0;
+        const batchStake = round2(pendingBatch.reduce((acc, t) => acc + t.stake, 0));
         ratioRecoveryState = stepRatioRecoveryState(ratioRecoveryState, {
-          won,
-          stake: settling.stake,
-          profit: tradeProfit,
+          won: ratioWon,
+          stake: batchStake,
+          profit: batchProfit,
           consecutivesToSwitch: Math.max(1, config.ratioConsecutivesToSwitch || 3),
           stepRecovery: Math.max(1, config.ratioStepRecovery || 3),
         });
@@ -529,7 +598,7 @@ export function stepBacktestRunner(
       let hitMaxMtgReset = false;
       if (
         activeMaxMode === 'consecutive' &&
-        !won &&
+        !anyWon &&
         config.maxMartingale > 0 &&
         martingaleLevel >= config.maxMartingale
       ) {
@@ -546,6 +615,7 @@ export function stepBacktestRunner(
           isHunterActive = false;
           hunterStrikeCount = 0;
           lastHunterTrade = null;
+          lastHunterMatchTargets = [];
           hunterPausedThisTick = true;
           isVirtualShifted = false;
           consecutiveRealLosses = 0;
@@ -555,14 +625,22 @@ export function stepBacktestRunner(
       }
 
       // Hunter Protocol check (activates on loss, pauses on win or when strike limit is reached)
-      if (!hitMaxMtgReset && config.isHunterEnabled && !settling.isVirtual) {
-        if (won) {
+      if (!hitMaxMtgReset && config.isHunterEnabled && !isBatchVirtual) {
+        if (anyWon) {
           isHunterActive = false;
           hunterStrikeCount = 0;
         } else {
-          const wasHunterStrike = settling.isHunter;
+          const wasHunterStrike = firstSettling.isHunter;
           isHunterActive = true;
-          lastHunterTrade = { type: settling.type, barrier: settling.barrier };
+          lastHunterTrade = { type: firstSettling.type, barrier: firstSettling.barrier };
+          if (firstSettling.type === 'match') {
+            const matchTargets = pendingBatch
+              .map((t) => t.barrier)
+              .filter((b): b is number => typeof b === 'number' && !Number.isNaN(b));
+            if (matchTargets.length > 0) {
+              lastHunterMatchTargets = matchTargets;
+            }
+          }
           if (wasHunterStrike) {
             hunterStrikeCount += 1;
             if (config.isHunterCountEnabled && hunterStrikeCount >= Math.max(1, config.hunterCountLimit || 3)) {
@@ -616,51 +694,66 @@ export function stepBacktestRunner(
 
   const aiGaps = computeBacktestAiGaps(idx, pack, config);
 
-  // 3. Evaluate strategy & place next 1-tick trade if another tick remains (or live stream is appending)
+  // 3. Evaluate strategy & place next 1-tick trade(s) if another tick remains (or live stream is appending)
   const waitForLive = Boolean(options?.waitForLiveTicks);
   if (!isTerminal && !hunterPausedThisTick && (nextCursor < pack.tickCount || waitForLive)) {
-    const isDexStrategy =
-      config.strategy === 'dex_even_odd' || config.strategy === 'dex_over_under';
     const useVirtualHook = config.isLossHookEnabled && !isHuntingInReal;
     const useVirtualShift =
       !config.isLossHookEnabled &&
-      isDexStrategy &&
       config.isVirtualShiftsEnabled &&
       isVirtualShifted;
     const nextTradeIsVirtual = useVirtualHook || useVirtualShift;
     const hunterKickstarted = config.isHunterEnabled && isHunterActive && !nextTradeIsVirtual;
-    let signal: { type: 'even' | 'odd' | 'over' | 'under' | 'match'; barrier?: number } | null = null;
+    let signalsToPlace: Array<{ type: 'even' | 'odd' | 'over' | 'under' | 'match'; barrier?: number }> = [];
 
-    if (config.strategy === 'ai_trade') {
+    if (isDigitMatch && (config.matchStrategy ?? 'scanner') === 'scanner') {
+      const scan = computeBacktestMatchMissingDigits(idx, pack, config);
+      let matchTargets: number[] = [];
+      if (hunterKickstarted) {
+        if (lastHunterMatchTargets.length > 0) {
+          matchTargets = lastHunterMatchTargets;
+        } else if (scan.missing.length > 0) {
+          matchTargets = scan.missing.slice(0, scan.analyzeCount);
+        }
+      } else if (scan.ready) {
+        matchTargets = scan.targets;
+      }
+      if (matchTargets.length > 0) {
+        signalsToPlace = matchTargets.map((b) => ({ type: 'match', barrier: b }));
+      }
+    } else if (config.strategy === 'ai_trade') {
       const rawSignal = evaluateStrategySignal(idx, pack, config, discoveredPatterns, aiGaps);
       const rawSignalKey = rawSignal ? `${rawSignal.type}:${rawSignal.barrier ?? ''}` : null;
 
       if (hunterKickstarted) {
         // Keep signal key synced while Hunter strikes so a win or pause waits for a fresh signal
         aiLastSignalKey = rawSignalKey;
-        signal = lastHunterTrade || rawSignal;
+        const chosen = lastHunterTrade || rawSignal;
+        if (chosen) signalsToPlace = [chosen];
       } else if (!rawSignalKey) {
         aiLastSignalKey = null;
       } else if (aiLastSignalKey !== rawSignalKey) {
         aiLastSignalKey = rawSignalKey;
-        signal = rawSignal;
+        if (rawSignal) signalsToPlace = [rawSignal];
       }
     } else {
-      signal = hunterKickstarted
+      const chosen = hunterKickstarted
         ? lastHunterTrade || evaluateStrategySignal(idx, pack, config, discoveredPatterns, aiGaps)
         : evaluateStrategySignal(idx, pack, config, discoveredPatterns, aiGaps);
+      if (chosen) signalsToPlace = [chosen];
     }
 
-    if (signal) {
-      const ratio = payoutRatioResolver(signal.type, signal.barrier);
+    if (signalsToPlace.length > 0) {
+      const primarySig = signalsToPlace[0];
+      const ratio = payoutRatioResolver(primarySig.type, primarySig.barrier);
       const baseStake = Math.max(0.35, round2(config.stake || 0.35));
       let nextStake = baseStake;
 
       if (!nextTradeIsVirtual) {
-        if (config.recoveryMode === 'ratio_recovery') {
+        if (effectiveRecoveryMode === 'ratio_recovery') {
           nextStake = getRatioRecoveryNextStake(ratioRecoveryState, baseStake, ratio);
         } else if (martingaleLevel > 0) {
-          if (config.recoveryMode === 'auto_martingale') {
+          if (effectiveRecoveryMode === 'auto_martingale') {
             const realHistoryForLoss = trades.map((t) => ({
               is_virtual_trade: t.isVirtual,
               status: t.status,
@@ -699,6 +792,7 @@ export function stepBacktestRunner(
           isHunterActive = false;
           hunterStrikeCount = 0;
           lastHunterTrade = null;
+          lastHunterMatchTargets = [];
           isVirtualShifted = false;
           consecutiveRealLosses = 0;
           isHuntingInReal = false;
@@ -709,23 +803,33 @@ export function stepBacktestRunner(
       }
 
       if (!stopForMaxStake) {
-        lastHunterTrade = { type: signal.type, barrier: signal.barrier };
-        openTrade = {
-          id: `bt-${idx}-${epoch}`,
-          tickIndex: idx,
-          epoch,
-          symbol: pack.symbol,
-          type: signal.type,
-          barrier: signal.barrier,
-          entryDigit: digit,
-          stake: nextStake,
-          status: 'open',
-          profit: 0,
-          martingaleLevel: nextTradeIsVirtual ? 0 : martingaleLevel,
-          isVirtual: nextTradeIsVirtual,
-          isHunter: tradeIsHunter,
-          payoutRatioUsed: ratio,
-        };
+        lastHunterTrade = { type: primarySig.type, barrier: primarySig.barrier };
+        if (primarySig.type === 'match') {
+          lastHunterMatchTargets = signalsToPlace
+            .map((s) => s.barrier)
+            .filter((b): b is number => typeof b === 'number' && !Number.isNaN(b));
+        }
+        openTrades = signalsToPlace.map((sig, si) => {
+          const sigRatio =
+            si === 0 ? ratio : payoutRatioResolver(sig.type, sig.barrier);
+          return {
+            id: signalsToPlace.length > 1 ? `bt-${idx}-${epoch}-${sig.barrier ?? si}` : `bt-${idx}-${epoch}`,
+            tickIndex: idx,
+            epoch,
+            symbol: pack.symbol,
+            type: sig.type,
+            barrier: sig.barrier,
+            entryDigit: digit,
+            stake: nextStake,
+            status: 'open' as const,
+            profit: 0,
+            martingaleLevel: nextTradeIsVirtual ? 0 : martingaleLevel,
+            isVirtual: nextTradeIsVirtual,
+            isHunter: tradeIsHunter,
+            payoutRatioUsed: sigRatio,
+          };
+        });
+        openTrade = openTrades[0] || null;
       }
     }
   } else if (!isTerminal && hunterPausedThisTick && config.strategy === 'ai_trade') {
@@ -756,12 +860,14 @@ export function stepBacktestRunner(
     isHunterActive,
     hunterStrikeCount,
     lastHunterTrade,
+    lastHunterMatchTargets,
     isVirtualShifted,
     consecutiveRealLosses,
     consecutiveVirtualLosses,
     isHuntingInReal,
     ratioRecoveryState,
     openTrade,
+    openTrades,
     trades,
     discoveredPatterns,
     lastPatternScanAtCursor,
@@ -879,6 +985,11 @@ export async function runFullBacktestAnalysisAsync(params: {
   const dexMaxLen = Math.max(dexMinLen, Math.min(8, config.dexPatternMaxLen || 4));
   const aiWindowSize = Math.max(1, config.aiTickSample || 20);
   const aiTargetMissing = Math.max(1, Math.min(9, config.aiMissingDigitsCount || 3));
+  const isDigitMatch = config.strategy === 'digit_match';
+  const matchIsScanner = isDigitMatch && (config.matchStrategy ?? 'scanner') === 'scanner';
+  const matchWindowSize = Math.max(1, Math.min(5000, config.matchTickSample ?? 30));
+  const matchAnalyzeCount = Math.max(1, Math.min(5, config.matchDigitsToAnalyze ?? 1));
+  const effectiveRecoveryMode: BacktestRecoveryMode = isDigitMatch ? 'standard' : config.recoveryMode;
   const baseStake = Math.max(0.35, round2(config.stake || 0.35));
   const mtgMult = Math.max(1, config.martingaleMultiplier || 2.1);
   const ratioSwitch = Math.max(1, config.ratioConsecutivesToSwitch || 3);
@@ -924,12 +1035,14 @@ export async function runFullBacktestAnalysisAsync(params: {
   let isHunterActive = false;
   let hunterStrikeCount = 0;
   let lastHunterTrade: BacktestRunnerState['lastHunterTrade'] = null;
+  let lastHunterMatchTargets: number[] = [];
   let isVirtualShifted = false;
   let consecutiveRealLosses = 0;
   let consecutiveVirtualLosses = 0;
   let isHuntingInReal = false;
   let ratioRecoveryState: RatioRecoveryState = { ...DEFAULT_RATIO_RECOVERY_STATE };
   let openTrade: BacktestTradeRecord | null = null;
+  let openTrades: BacktestTradeRecord[] = [];
   let status: BacktestStatus = 'running';
   let stopReason: string | null = null;
   let aiLastSignalKey: string | null = null;
@@ -939,6 +1052,7 @@ export async function runFullBacktestAnalysisAsync(params: {
 
   const digitCounts = Array(10).fill(0);
   const aiWindowCounts = new Int32Array(10);
+  const matchWindowCounts = new Int32Array(10);
   const settledAsc: BacktestTradeRecord[] = [];
   const MAX_STORED_TRADES = 50000;
 
@@ -1007,7 +1121,7 @@ export async function runFullBacktestAnalysisAsync(params: {
         : { type: 'under', barrier: safeUnder };
     }
 
-    if (config.strategy === 'digit_match') {
+    if (config.strategy === 'digit_match' && !matchIsScanner) {
       const targetDigit = Math.max(0, Math.min(9, config.matchDigit));
       if (digits[idx] === targetDigit) {
         return { type: 'match', barrier: targetDigit };
@@ -1024,65 +1138,84 @@ export async function runFullBacktestAnalysisAsync(params: {
   let finalCursor = 0;
 
   for (let idx = 0; idx < totalTicks; idx++) {
-    const quote = pack.quotes[idx];
     const epoch = pack.epochs[idx];
     const digit = digits[idx];
     digitCounts[digit] += 1;
 
-    // Update O(1) sliding window counts for AI gaps
+    // Update O(1) sliding window counts for AI gaps & Digit Match Missing Scanner
     aiWindowCounts[digit] += 1;
     if (idx >= aiWindowSize) {
       aiWindowCounts[digits[idx - aiWindowSize]] -= 1;
     }
+    if (matchIsScanner) {
+      matchWindowCounts[digit] += 1;
+      if (idx >= matchWindowSize) {
+        matchWindowCounts[digits[idx - matchWindowSize]] -= 1;
+      }
+    }
 
     let hunterPausedThisTick = false;
 
-    // 1. Settle previous tick's open contract against this tick's digit
-    if (openTrade) {
-      const settling: BacktestTradeRecord = openTrade;
+    // 1. Settle previous tick's open contract(s) against this tick's digit
+    if (openTrades.length > 0) {
+      const pendingBatch = openTrades;
+      openTrades = [];
       openTrade = null;
-      const won = didTradeWin(settling, digit, config);
-      const tradeProfit = won
-        ? round2(settling.stake * settling.payoutRatioUsed)
-        : round2(-settling.stake);
 
-      const settledTrade: BacktestTradeRecord = {
-        ...settling,
-        status: won ? 'won' : 'lost',
-        exitDigit: digit,
-        profit: tradeProfit,
-      };
-      if (settledAsc.length < MAX_STORED_TRADES) {
-        settledAsc.push(settledTrade);
-      } else {
-        // Keep newest MAX_STORED_TRADES cleanly
-        settledAsc.shift();
-        settledAsc.push(settledTrade);
+      let anyWon = false;
+      let batchProfit = 0;
+      const isBatchVirtual = pendingBatch[0].isVirtual;
+      const firstSettling = pendingBatch[0];
+
+      for (let bi = 0; bi < pendingBatch.length; bi++) {
+        const settling = pendingBatch[bi];
+        const won = didTradeWin(settling, digit, config);
+        const tradeProfit = won
+          ? round2(settling.stake * settling.payoutRatioUsed)
+          : round2(-settling.stake);
+
+        if (won) anyWon = true;
+        batchProfit = round2(batchProfit + tradeProfit);
+
+        const settledTrade: BacktestTradeRecord = {
+          ...settling,
+          status: won ? 'won' : 'lost',
+          exitDigit: digit,
+          profit: tradeProfit,
+        };
+        if (settledAsc.length < MAX_STORED_TRADES) {
+          settledAsc.push(settledTrade);
+        } else {
+          settledAsc.shift();
+          settledAsc.push(settledTrade);
+        }
+
+        if (!settling.isVirtual) {
+          if (settling.stake > maxStake) maxStake = settling.stake;
+          if (won) wins += 1;
+          else losses += 1;
+        } else {
+          if (won) virtualWins += 1;
+          else virtualLosses += 1;
+        }
       }
 
-      if (settling.isVirtual) {
-        if (won) {
-          virtualWins += 1;
+      if (isBatchVirtual) {
+        if (anyWon) {
           if (config.isLossHookEnabled) {
             consecutiveVirtualLosses = 0;
           } else {
             isVirtualShifted = false;
             consecutiveRealLosses = 0;
           }
-        } else {
-          virtualLosses += 1;
-          if (config.isLossHookEnabled) {
-            consecutiveVirtualLosses += 1;
-            if (consecutiveVirtualLosses >= hookThreshold) {
-              isHuntingInReal = true;
-            }
+        } else if (config.isLossHookEnabled) {
+          consecutiveVirtualLosses += 1;
+          if (consecutiveVirtualLosses >= hookThreshold) {
+            isHuntingInReal = true;
           }
         }
       } else {
-        if (settling.stake > maxStake) maxStake = settling.stake;
-
-        if (won) {
-          wins += 1;
+        if (anyWon) {
           currentLossStreak = 0;
           currentStreakLossAmount = 0;
           martingaleLevel = 0;
@@ -1092,8 +1225,7 @@ export async function runFullBacktestAnalysisAsync(params: {
             consecutiveVirtualLosses = 0;
           }
         } else {
-          losses += 1;
-          const lossAmt = Math.abs(tradeProfit);
+          const lossAmt = Math.abs(batchProfit);
           currentLossStreak += 1;
           currentStreakLossAmount = round2(currentStreakLossAmount + lossAmt);
           if (currentLossStreak > maxConsecutiveLosses) {
@@ -1105,7 +1237,7 @@ export async function runFullBacktestAnalysisAsync(params: {
 
           martingaleLevel += 1;
 
-          if (!config.isLossHookEnabled && isDexStrategy && config.isVirtualShiftsEnabled) {
+          if (!config.isLossHookEnabled && config.isVirtualShiftsEnabled) {
             consecutiveRealLosses += 1;
             if (consecutiveRealLosses >= shiftThreshold) {
               isVirtualShifted = true;
@@ -1114,14 +1246,16 @@ export async function runFullBacktestAnalysisAsync(params: {
           }
         }
 
-        balance = round2(balance + tradeProfit);
-        netPnl = round2(netPnl + tradeProfit);
+        balance = round2(balance + batchProfit);
+        netPnl = round2(netPnl + batchProfit);
 
-        if (config.recoveryMode === 'ratio_recovery') {
+        if (effectiveRecoveryMode === 'ratio_recovery') {
+          const ratioWon = pendingBatch.length === 1 ? anyWon : batchProfit >= 0;
+          const batchStake = round2(pendingBatch.reduce((acc, t) => acc + t.stake, 0));
           ratioRecoveryState = stepRatioRecoveryState(ratioRecoveryState, {
-            won,
-            stake: settling.stake,
-            profit: tradeProfit,
+            won: ratioWon,
+            stake: batchStake,
+            profit: batchProfit,
             consecutivesToSwitch: ratioSwitch,
             stepRecovery: ratioStep,
           });
@@ -1135,7 +1269,7 @@ export async function runFullBacktestAnalysisAsync(params: {
         let hitMaxMtgReset = false;
         if (
           activeMaxMode === 'consecutive' &&
-          !won &&
+          !anyWon &&
           config.maxMartingale > 0 &&
           martingaleLevel >= config.maxMartingale
         ) {
@@ -1152,6 +1286,7 @@ export async function runFullBacktestAnalysisAsync(params: {
             isHunterActive = false;
             hunterStrikeCount = 0;
             lastHunterTrade = null;
+            lastHunterMatchTargets = [];
             hunterPausedThisTick = true;
             isVirtualShifted = false;
             consecutiveRealLosses = 0;
@@ -1160,14 +1295,22 @@ export async function runFullBacktestAnalysisAsync(params: {
           }
         }
 
-        if (!hitMaxMtgReset && config.isHunterEnabled && !settling.isVirtual) {
-          if (won) {
+        if (!hitMaxMtgReset && config.isHunterEnabled && !isBatchVirtual) {
+          if (anyWon) {
             isHunterActive = false;
             hunterStrikeCount = 0;
           } else {
-            const wasHunterStrike = settling.isHunter;
+            const wasHunterStrike = firstSettling.isHunter;
             isHunterActive = true;
-            lastHunterTrade = { type: settling.type, barrier: settling.barrier };
+            lastHunterTrade = { type: firstSettling.type, barrier: firstSettling.barrier };
+            if (firstSettling.type === 'match') {
+              const matchTargets = pendingBatch
+                .map((t) => t.barrier)
+                .filter((b): b is number => typeof b === 'number' && !Number.isNaN(b));
+              if (matchTargets.length > 0) {
+                lastHunterMatchTargets = matchTargets;
+              }
+            }
             if (wasHunterStrike) {
               hunterStrikeCount += 1;
               if (config.isHunterCountEnabled && hunterStrikeCount >= hunterLimit) {
@@ -1215,47 +1358,66 @@ export async function runFullBacktestAnalysisAsync(params: {
 
     aiGaps = computeGapsFromCounts(aiWindowCounts, nextCursor >= aiWindowSize, config);
 
-    // 3. Evaluate strategy & place next 1-tick trade
+    // 3. Evaluate strategy & place next 1-tick trade(s)
     if (!isTerminal && !hunterPausedThisTick && nextCursor < totalTicks) {
       const useVirtualHook = config.isLossHookEnabled && !isHuntingInReal;
       const useVirtualShift =
         !config.isLossHookEnabled &&
-        isDexStrategy &&
         config.isVirtualShiftsEnabled &&
         isVirtualShifted;
       const nextTradeIsVirtual = useVirtualHook || useVirtualShift;
       const hunterKickstarted = config.isHunterEnabled && isHunterActive && !nextTradeIsVirtual;
-      let signal: { type: 'even' | 'odd' | 'over' | 'under' | 'match'; barrier?: number } | null =
-        null;
+      let signalsToPlace: Array<{ type: 'even' | 'odd' | 'over' | 'under' | 'match'; barrier?: number }> = [];
 
-      if (config.strategy === 'ai_trade') {
+      if (matchIsScanner) {
+        let targets: number[] = [];
+        if (hunterKickstarted && lastHunterMatchTargets.length > 0) {
+          targets = lastHunterMatchTargets;
+        } else if (nextCursor >= matchWindowSize) {
+          const missing: number[] = [];
+          for (let d = 0; d <= 9; d++) {
+            if (matchWindowCounts[d] === 0) missing.push(d);
+          }
+          if (hunterKickstarted) {
+            if (missing.length > 0) targets = missing.slice(0, matchAnalyzeCount);
+          } else if (missing.length >= matchAnalyzeCount) {
+            targets = missing.slice(0, matchAnalyzeCount);
+          }
+        }
+        if (targets.length > 0) {
+          signalsToPlace = targets.map((b) => ({ type: 'match', barrier: b }));
+        }
+      } else if (config.strategy === 'ai_trade') {
         const rawSignal = evalSignalAt(idx, discoveredPatterns, aiGaps);
         const rawSignalKey = rawSignal ? `${rawSignal.type}:${rawSignal.barrier ?? ''}` : null;
 
         if (hunterKickstarted) {
           aiLastSignalKey = rawSignalKey;
-          signal = lastHunterTrade || rawSignal;
+          const chosen = lastHunterTrade || rawSignal;
+          if (chosen) signalsToPlace = [chosen];
         } else if (!rawSignalKey) {
           aiLastSignalKey = null;
         } else if (aiLastSignalKey !== rawSignalKey) {
           aiLastSignalKey = rawSignalKey;
-          signal = rawSignal;
+          if (rawSignal) signalsToPlace = [rawSignal];
         }
       } else {
-        signal = hunterKickstarted
+        const chosen = hunterKickstarted
           ? lastHunterTrade || evalSignalAt(idx, discoveredPatterns, aiGaps)
           : evalSignalAt(idx, discoveredPatterns, aiGaps);
+        if (chosen) signalsToPlace = [chosen];
       }
 
-      if (signal) {
-        const ratio = getCachedRatio(signal.type, signal.barrier);
+      if (signalsToPlace.length > 0) {
+        const primarySig = signalsToPlace[0];
+        const ratio = getCachedRatio(primarySig.type, primarySig.barrier);
         let nextStake = baseStake;
 
         if (!nextTradeIsVirtual) {
-          if (config.recoveryMode === 'ratio_recovery') {
+          if (effectiveRecoveryMode === 'ratio_recovery') {
             nextStake = getRatioRecoveryNextStake(ratioRecoveryState, baseStake, ratio);
           } else if (martingaleLevel > 0) {
-            if (config.recoveryMode === 'auto_martingale') {
+            if (effectiveRecoveryMode === 'auto_martingale') {
               const accumLoss = calcAutoMtgLossFromAscending(settledAsc, martingaleLevel);
               nextStake = accumLoss > 0.005 ? calcRecoveryStake(accumLoss, ratio) : baseStake;
             } else {
@@ -1288,6 +1450,7 @@ export async function runFullBacktestAnalysisAsync(params: {
             isHunterActive = false;
             hunterStrikeCount = 0;
             lastHunterTrade = null;
+            lastHunterMatchTargets = [];
             isVirtualShifted = false;
             consecutiveRealLosses = 0;
             isHuntingInReal = false;
@@ -1298,23 +1461,35 @@ export async function runFullBacktestAnalysisAsync(params: {
         }
 
         if (!stopForMaxStake) {
-          lastHunterTrade = { type: signal.type, barrier: signal.barrier };
-          openTrade = {
-            id: `bt-${idx}-${epoch}`,
-            tickIndex: idx,
-            epoch,
-            symbol: pack.symbol,
-            type: signal.type,
-            barrier: signal.barrier,
-            entryDigit: digit,
-            stake: nextStake,
-            status: 'open',
-            profit: 0,
-            martingaleLevel: nextTradeIsVirtual ? 0 : martingaleLevel,
-            isVirtual: nextTradeIsVirtual,
-            isHunter: tradeIsHunter,
-            payoutRatioUsed: ratio,
-          };
+          lastHunterTrade = { type: primarySig.type, barrier: primarySig.barrier };
+          if (primarySig.type === 'match') {
+            lastHunterMatchTargets = signalsToPlace
+              .map((s) => s.barrier)
+              .filter((b): b is number => typeof b === 'number' && !Number.isNaN(b));
+          }
+          openTrades = signalsToPlace.map((sig, si) => {
+            const sigRatio = si === 0 ? ratio : getCachedRatio(sig.type, sig.barrier);
+            return {
+              id:
+                signalsToPlace.length > 1
+                  ? `bt-${idx}-${epoch}-${sig.barrier ?? si}`
+                  : `bt-${idx}-${epoch}`,
+              tickIndex: idx,
+              epoch,
+              symbol: pack.symbol,
+              type: sig.type,
+              barrier: sig.barrier,
+              entryDigit: digit,
+              stake: nextStake,
+              status: 'open' as const,
+              profit: 0,
+              martingaleLevel: nextTradeIsVirtual ? 0 : martingaleLevel,
+              isVirtual: nextTradeIsVirtual,
+              isHunter: tradeIsHunter,
+              payoutRatioUsed: sigRatio,
+            };
+          });
+          openTrade = openTrades[0] || null;
         }
       }
     } else if (!isTerminal && hunterPausedThisTick && config.strategy === 'ai_trade') {
@@ -1377,12 +1552,14 @@ export async function runFullBacktestAnalysisAsync(params: {
               isHunterActive,
               hunterStrikeCount,
               lastHunterTrade,
+              lastHunterMatchTargets,
               isVirtualShifted,
               consecutiveRealLosses,
               consecutiveVirtualLosses,
               isHuntingInReal,
               ratioRecoveryState,
               openTrade,
+              openTrades,
               trades: settledAsc.slice().reverse(),
               discoveredPatterns,
               lastPatternScanAtCursor,
@@ -1432,12 +1609,14 @@ export async function runFullBacktestAnalysisAsync(params: {
       isHunterActive,
       hunterStrikeCount,
       lastHunterTrade,
+      lastHunterMatchTargets,
       isVirtualShifted,
       consecutiveRealLosses,
       consecutiveVirtualLosses,
       isHuntingInReal,
       ratioRecoveryState,
       openTrade,
+      openTrades,
       trades: settledAsc.slice().reverse(),
       discoveredPatterns,
       lastPatternScanAtCursor,

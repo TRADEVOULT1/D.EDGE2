@@ -1334,27 +1334,32 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         // VIRTUAL HOOK LOGIC
         if (lastTrade.is_virtual_trade) {
           if (!won) {
-            setConsecutiveVirtualLosses(prev => {
-              const next = prev + 1;
-              const threshold = parseInt(settingsRef.current.lossHook || '1', 10);
-              if (next >= threshold) setIsHuntingInReal(true);
-              return next;
-            });
+            const next = consecutiveVirtualLossesRef.current + 1;
+            consecutiveVirtualLossesRef.current = next;
+            setConsecutiveVirtualLosses(next);
+            const threshold = Math.max(1, parseInt(settingsRef.current.lossHook || '1', 10) || 1);
+            if (next >= threshold) {
+              isHuntingInRealRef.current = true;
+              setIsHuntingInReal(true);
+            }
           } else {
+            consecutiveVirtualLossesRef.current = 0;
             setConsecutiveVirtualLosses(0); // Win in virtual resets streak
           }
         } else {
           // REAL PHASE LOGIC
           if (won) {
             updateMartingaleLevel(0);
+            isHuntingInRealRef.current = false;
             setIsHuntingInReal(false); // Return to virtual hunt
+            consecutiveVirtualLossesRef.current = 0;
             setConsecutiveVirtualLosses(0);
           } else {
             advanceMartingaleLevel(maxM);
           }
         }
-      } else if (isDex && settingsRef.current.isVirtualShiftsEnabled) {
-        // VIRTUAL SHIFTS LOGIC (Calculation Dex)
+      } else if (settingsRef.current.isVirtualShiftsEnabled) {
+        // VIRTUAL SHIFTS LOGIC (all strategies)
         if (lastTrade.is_virtual_trade) {
           // Stay in virtual until 1 win; real martingale stays paused and no martingale applies in virtual
           if (won) {
@@ -4252,12 +4257,12 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     if (!Number.isFinite(baseStake) || baseStake <= 0) return null;
     let stake = baseStake;
 
-    // Virtual execution logic for Virtual Hook or Calculation Dex Virtual Shifts
-    const useVirtualHook = settingsRef.current.isLossHookEnabled && !isHuntingInReal;
+    // Virtual execution logic for Virtual Hook or Virtual Shifts (all strategies; refs prevent stale closure flips)
+    const useVirtualHook = settingsRef.current.isLossHookEnabled && !isHuntingInRealRef.current;
     const useVirtualShift =
-      activeRobotIdRef.current === 'calculation_dex' &&
+      !settingsRef.current.isLossHookEnabled &&
       settingsRef.current.isVirtualShiftsEnabled &&
-      (isVirtualShifted || isVirtualShiftedRef.current);
+      isVirtualShiftedRef.current;
     const useVirtual = useVirtualHook || useVirtualShift;
 
     const payoutRatio = getContractYield(params.type, params.barrier);
@@ -4614,7 +4619,12 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       return { type: 'even' };
     };
 
-    const hunterKickstarted = isHunterEnabled && isHunterActiveRef.current;
+    const nextTradeIsVirtual =
+      (settingsRef.current.isLossHookEnabled && !isHuntingInRealRef.current) ||
+      (!settingsRef.current.isLossHookEnabled &&
+        settingsRef.current.isVirtualShiftsEnabled &&
+        isVirtualShiftedRef.current);
+    const hunterKickstarted = isHunterEnabled && isHunterActiveRef.current && !nextTradeIsVirtual;
     let tradeToExecute: { type: string; barrier?: number } | null = null;
 
     if (hunterKickstarted) {
@@ -5566,7 +5576,12 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     const tickKey = latestTick.id || latestTick.epoch;
     if (lastDigitMatchEpochRef.current === tickKey) return;
 
-    const hunterKickstarted = isHunterEnabled && isHunterActiveRef.current;
+    const nextTradeIsVirtual =
+      (settingsRef.current.isLossHookEnabled && !isHuntingInRealRef.current) ||
+      (!settingsRef.current.isLossHookEnabled &&
+        settingsRef.current.isVirtualShiftsEnabled &&
+        isVirtualShiftedRef.current);
+    const hunterKickstarted = isHunterEnabled && isHunterActiveRef.current && !nextTradeIsVirtual;
     let targets: number[] = [];
 
     if (hunterKickstarted) {
@@ -5676,7 +5691,12 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     }
     const rawSignalKey = rawSignalParams ? `${rawSignalParams.type}:${rawSignalParams.barrier ?? ''}` : null;
 
-    const hunterKickstarted = isHunterEnabled && isHunterActiveRef.current;
+    const nextTradeIsVirtual =
+      (settingsRef.current.isLossHookEnabled && !isHuntingInRealRef.current) ||
+      (!settingsRef.current.isLossHookEnabled &&
+        settingsRef.current.isVirtualShiftsEnabled &&
+        isVirtualShiftedRef.current);
+    const hunterKickstarted = isHunterEnabled && isHunterActiveRef.current && !nextTradeIsVirtual;
     let tradeParams: { type: string; barrier?: number } | null = null;
 
     if (hunterKickstarted) {
@@ -5778,14 +5798,32 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       strategyType, setStrategyType, strategyParams, 
       setStrategyParams: (p) => setStrategyParams(v => ({...v, ...p})), 
       executionSettings, setExecutionSettings: (s) => {
-        if (s.isRatioRecoveryEnabled === false) {
+        const patch = { ...s };
+        if (patch.isVirtualShiftsEnabled === true && patch.isLossHookEnabled !== true) {
+          patch.isLossHookEnabled = false;
+        } else if (patch.isLossHookEnabled === true && patch.isVirtualShiftsEnabled !== true) {
+          patch.isVirtualShiftsEnabled = false;
+        }
+        if (patch.isVirtualShiftsEnabled === false) {
+          consecutiveRealLossesRef.current = 0;
+          isVirtualShiftedRef.current = false;
+          setConsecutiveRealLosses(0);
+          setIsVirtualShifted(false);
+        }
+        if (patch.isLossHookEnabled === false) {
+          consecutiveVirtualLossesRef.current = 0;
+          isHuntingInRealRef.current = false;
+          setConsecutiveVirtualLosses(0);
+          setIsHuntingInReal(false);
+        }
+        if (patch.isRatioRecoveryEnabled === false) {
           ratioRecoveryStateRef.current = { ...DEFAULT_RATIO_RECOVERY_STATE };
           setRatioRecoveryState(DEFAULT_RATIO_RECOVERY_STATE);
           if (typeof window !== 'undefined') {
             localStorage.removeItem(RATIO_RECOVERY_STATE_KEY);
           }
         }
-        setExecutionSettings(v => ({...v, ...s}));
+        setExecutionSettings(v => ({...v, ...patch}));
       }, 
       sessionProtocol, setSessionProtocol: (p) => setSessionProtocol(v => ({...v, ...p})), 
       setSaveSettingsEnabled,
@@ -5832,6 +5870,16 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         dexHunterCountRef.current = 0;
         setDexHunterCount(0);
         lastAiTradeSignalKeyRef.current = null;
+        if (val) {
+          consecutiveVirtualLossesRef.current = 0;
+          setConsecutiveVirtualLosses(0);
+          isHuntingInRealRef.current = false;
+          setIsHuntingInReal(false);
+          consecutiveRealLossesRef.current = 0;
+          setConsecutiveRealLosses(0);
+          isVirtualShiftedRef.current = false;
+          setIsVirtualShifted(false);
+        }
         setIsMonitoring(val);
       }, 
       stopBotSession: () => setIsAutoTrading(false), switchAccount, 
@@ -5860,7 +5908,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
                   ? `REAL NODE ACTIVE · RATIO ${ratioRecoveryState.mode === 0 ? 'DEFAULT' : `MODE ${ratioRecoveryState.mode}`}`
                   : `REAL NODE ACTIVE (RECOVERY LVL ${currentMartingaleLevel})`)
               : `VIRTUAL NODE: ${consecutiveVirtualLosses}/${executionSettings.lossHook} LOSSES`)
-          : (activeRobotId === 'calculation_dex' && executionSettings.isVirtualShiftsEnabled && isVirtualShifted)
+          : (executionSettings.isVirtualShiftsEnabled && isVirtualShifted)
             ? `VIRTUAL SHIFT ACTIVE (MTG LVL ${currentMartingaleLevel} PAUSED)`
             : executionSettings.isRatioRecoveryEnabled
               ? (ratioRecoveryState.mode === 0
@@ -5873,7 +5921,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
                   : ratioRecoveryState.awaitingBaseWin
                     ? `RATIO BASE RESET ($${executionSettings.stake}) · POOL $${ratioRecoveryState.modePoolTarget.toFixed(2)}`
                     : `RATIO STEP RECOVERY · POOL $${ratioRecoveryState.modePoolTarget.toFixed(2)} (STEP $${ratioRecoveryState.stepTargetProfit.toFixed(2)})`)
-              : (activeRobotId === 'calculation_dex' && executionSettings.isVirtualShiftsEnabled)
+              : executionSettings.isVirtualShiftsEnabled
                 ? `REAL ACCOUNT · ${consecutiveRealLosses}/${Math.max(1, parseInt(executionSettings.virtualShifts || '2', 10) || 2)} LOSSES TO SHIFT · LVL ${currentMartingaleLevel}`
                 : (isHunterEnabled && isHunterActive)
                   ? (executionSettings.isHunterCountEnabled

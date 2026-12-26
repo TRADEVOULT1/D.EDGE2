@@ -8,7 +8,7 @@ import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Hash, Target as HunterIcon, Play, Square, Loader2, BarChart3, Settings2 } from 'lucide-react';
+import { Hash, Target as HunterIcon, Play, Square, Loader2, BarChart3, Settings2, ArrowLeftRight } from 'lucide-react';
 import { DigitMatchAnalysisPanel } from './digit-match-analysis-panel';
 import { cn } from '@/lib/utils';
 
@@ -103,6 +103,56 @@ export function DigitMatchControls() {
                </div>
             </div>
           )}
+
+          <div className="p-3 bg-white/[0.03] rounded-xl border border-white/10 space-y-2.5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex flex-col">
+                <Label className="text-[10px] font-black uppercase text-primary flex items-center gap-1.5 tracking-wider">
+                  <ArrowLeftRight className="w-3.5 h-3.5" /> Virtual Shifts
+                </Label>
+                <span className="text-[9px] text-muted-foreground mt-0.5">
+                  Shift to virtual after real losses; return on virtual win
+                </span>
+              </div>
+              <Switch
+                checked={executionSettings.isVirtualShiftsEnabled ?? false}
+                onCheckedChange={(val) =>
+                  setExecutionSettings({
+                    isVirtualShiftsEnabled: val,
+                    ...(val ? { isLossHookEnabled: false } : {}),
+                  })
+                }
+                disabled={isMonitoring}
+              />
+            </div>
+
+            {executionSettings.isVirtualShiftsEnabled && (
+              <div className="flex items-center justify-between gap-3 pt-2 border-t border-white/5">
+                <Label className="text-[9px] font-bold uppercase text-muted-foreground">
+                  Consecutive Real Losses
+                </Label>
+                <Input
+                  type="number"
+                  min="1"
+                  className="h-8 w-20 font-code tabular-nums font-bold text-xs bg-background border-primary/20"
+                  value={executionSettings.virtualShifts ?? '2'}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    if (raw === '') {
+                      setExecutionSettings({ virtualShifts: '' });
+                      return;
+                    }
+                    const num = parseInt(raw, 10);
+                    if (!Number.isNaN(num)) {
+                      setExecutionSettings({ virtualShifts: String(Math.max(1, num)) });
+                    }
+                  }}
+                  disabled={isMonitoring}
+                  placeholder="2"
+                />
+              </div>
+            )}
+          </div>
 
           <Button 
             className={cn(

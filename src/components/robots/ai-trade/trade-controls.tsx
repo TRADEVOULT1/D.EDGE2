@@ -7,7 +7,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
-import { Gavel, TrendingUp, TrendingDown, Wallet, Loader2, ShieldAlert, Binary, Ghost, Zap, Crosshair } from 'lucide-react';
+import { Gavel, TrendingUp, TrendingDown, Wallet, Loader2, ShieldAlert, Binary, Ghost, Zap, Crosshair, ArrowLeftRight } from 'lucide-react';
 import { RatioRecoveryControl } from '@/components/dashboard/ratio-recovery-control';
 import { MaximumLimitControl } from '@/components/dashboard/maximum-limit-control';
 import { cn } from '@/lib/utils';
@@ -136,7 +136,12 @@ export function TradeControls() {
               </Label>
               <Switch
                 checked={executionSettings.isLossHookEnabled || false}
-                onCheckedChange={(val) => setExecutionSettings({ isLossHookEnabled: val })}
+                onCheckedChange={(val) =>
+                  setExecutionSettings({
+                    isLossHookEnabled: val,
+                    ...(val ? { isVirtualShiftsEnabled: false } : {}),
+                  })
+                }
                 disabled={isMonitoring}
                 className="h-4 w-8"
               />
@@ -152,6 +157,56 @@ export function TradeControls() {
                 disabled={isMonitoring}
               />
             </div>
+          </div>
+
+          <div className="col-span-full space-y-2 p-2.5 bg-white/[0.03] rounded-lg border border-white/10">
+            <div className="flex items-center justify-between gap-1.5">
+              <div className="flex flex-col">
+                <Label className="text-[9px] font-black uppercase text-primary flex items-center gap-1.5 tracking-wider">
+                  <ArrowLeftRight className="w-3 h-3 shrink-0" /> Virtual Shifts
+                </Label>
+                <span className="text-[8px] text-muted-foreground mt-0.5">
+                  Shift to virtual after real losses; return on virtual win
+                </span>
+              </div>
+              <Switch
+                checked={executionSettings.isVirtualShiftsEnabled ?? false}
+                onCheckedChange={(val) =>
+                  setExecutionSettings({
+                    isVirtualShiftsEnabled: val,
+                    ...(val ? { isLossHookEnabled: false } : {}),
+                  })
+                }
+                disabled={isMonitoring}
+                className="h-4 w-8"
+              />
+            </div>
+            {executionSettings.isVirtualShiftsEnabled && (
+              <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/5">
+                <Label className="text-[8px] font-bold uppercase text-muted-foreground">
+                  Consecutive Real Losses
+                </Label>
+                <Input
+                  type="number"
+                  min="1"
+                  className="h-7 w-20 text-xs font-code tabular-nums font-bold bg-background border-primary/20"
+                  value={executionSettings.virtualShifts ?? '2'}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    if (raw === '') {
+                      setExecutionSettings({ virtualShifts: '' });
+                      return;
+                    }
+                    const num = parseInt(raw, 10);
+                    if (!Number.isNaN(num)) {
+                      setExecutionSettings({ virtualShifts: String(Math.max(1, num)) });
+                    }
+                  }}
+                  disabled={isMonitoring}
+                  placeholder="2"
+                />
+              </div>
+            )}
           </div>
         </div>
 

@@ -8,7 +8,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
-import { Sparkles, Gavel, Wallet, TrendingUp, TrendingDown, Play, Square, Loader2, Hash, Zap, Trophy, Ghost, ShieldAlert, Percent } from 'lucide-react';
+import { Sparkles, Gavel, Wallet, TrendingUp, TrendingDown, Play, Square, Loader2, Hash, Zap, Trophy, Ghost, ShieldAlert, Percent, ArrowLeftRight } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { RatioRecoveryControl } from '@/components/dashboard/ratio-recovery-control';
 
@@ -164,7 +164,12 @@ export function MagicBoxControls() {
                  </div>
                  <Switch 
                    checked={executionSettings.isLossHookEnabled} 
-                   onCheckedChange={(val) => setExecutionSettings({ isLossHookEnabled: val })} 
+                   onCheckedChange={(val) =>
+                     setExecutionSettings({
+                       isLossHookEnabled: val,
+                       ...(val ? { isVirtualShiftsEnabled: false } : {}),
+                     })
+                   } 
                    disabled={isMonitoring}
                  />
               </div>
@@ -172,7 +177,7 @@ export function MagicBoxControls() {
               {executionSettings.isLossHookEnabled && (
                 <div className="space-y-2 animate-in slide-in-from-top-2 duration-300">
                    <Label className="text-[9px] font-bold uppercase text-muted-foreground flex items-center gap-1.5">
-                      <ShieldAlert className="w-3 h-3 text-red-500" /> Real Loss Threshold
+                      <ShieldAlert className="w-3 h-3 text-red-500" /> Virtual Loss Threshold
                    </Label>
                    <Input 
                      type="number" 
@@ -184,8 +189,58 @@ export function MagicBoxControls() {
                      placeholder="Number of losses..."
                    />
                    <p className="text-[7px] text-muted-foreground uppercase leading-tight italic">
-                      After {executionSettings.lossHook} real loss(es), the system will switch to Virtual Mode until a win is achieved.
+                      After {executionSettings.lossHook} virtual loss(es), the system switches to Real Mode until a win is achieved.
                    </p>
+                </div>
+              )}
+           </div>
+
+           <div className="p-4 bg-white/5 rounded-2xl border border-white/10 space-y-4">
+              <div className="flex items-center justify-between">
+                 <div className="flex flex-col">
+                    <span className="text-[10px] font-bold uppercase text-primary flex items-center gap-1.5">
+                      <ArrowLeftRight className="w-3 h-3" /> Enable Virtual Shifts
+                    </span>
+                    <span className="text-[8px] text-muted-foreground uppercase italic leading-none mt-1">
+                      Shift to virtual on real losses; return on virtual win
+                    </span>
+                 </div>
+                 <Switch 
+                   checked={executionSettings.isVirtualShiftsEnabled ?? false} 
+                   onCheckedChange={(val) =>
+                     setExecutionSettings({
+                       isVirtualShiftsEnabled: val,
+                       ...(val ? { isLossHookEnabled: false } : {}),
+                     })
+                   } 
+                   disabled={isMonitoring}
+                 />
+              </div>
+              
+              {executionSettings.isVirtualShiftsEnabled && (
+                <div className="flex items-center justify-between gap-3 pt-2 border-t border-white/5">
+                   <Label className="text-[9px] font-bold uppercase text-muted-foreground">
+                      Consecutive Real Losses
+                   </Label>
+                   <Input 
+                     type="number" 
+                     min="1" 
+                     className="h-9 w-20 font-code tabular-nums font-bold text-sm bg-background border-primary/20" 
+                     value={executionSettings.virtualShifts ?? '2'} 
+                     onChange={(e) => {
+                       const raw = e.target.value;
+                       if (raw === '') {
+                         setExecutionSettings({ virtualShifts: '' });
+                         return;
+                       }
+                       const num = parseInt(raw, 10);
+                       if (!Number.isNaN(num)) {
+                         setExecutionSettings({ virtualShifts: String(Math.max(1, num)) });
+                       }
+                     }} 
+                     disabled={isMonitoring}
+                     placeholder="2"
+                   />
                 </div>
               )}
            </div>
