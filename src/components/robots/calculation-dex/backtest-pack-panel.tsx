@@ -212,7 +212,9 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
         maxStakeLimit: Math.max(0, parseFloat(executionSettings.maxStakeLimit || '0') || 0),
         isHunterEnabled: Boolean(isHunterEnabled),
         isHunterCountEnabled: Boolean(executionSettings.isHunterCountEnabled),
-        hunterCountLimit: parseIntClamped(executionSettings.hunterCount, 3, 1, 20),
+        hunterCountLimit: executionSettings.isHunterCountEnabled
+          ? parseIntClamped(executionSettings.hunterCount, 3, 1, 20)
+          : 0,
         isVirtualShiftsEnabled:
           Boolean(executionSettings.isVirtualShiftsEnabled) &&
           !Boolean(executionSettings.isLossHookEnabled),
@@ -3870,18 +3872,22 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                         <div className="flex items-center gap-2">
                           <Input
                             type="number"
-                            min="1"
+                            min="0"
                             max="20"
                             disabled={!config.isHunterEnabled}
-                            value={config.hunterCountLimit}
+                            value={config.isHunterCountEnabled ? config.hunterCountLimit : 0}
                             onChange={(e) => {
-                              updateConfig(
-                                'hunterCountLimit',
-                                Math.max(1, parseInt(e.target.value || '3', 10) || 1)
-                              );
-                              updateConfig('isHunterCountEnabled', true);
+                              const parsed = parseInt(e.target.value, 10);
+                              if (!Number.isFinite(parsed) || parsed <= 0) {
+                                updateConfig('hunterCountLimit', 0);
+                                updateConfig('isHunterCountEnabled', false);
+                              } else {
+                                updateConfig('hunterCountLimit', Math.min(20, parsed));
+                                updateConfig('isHunterCountEnabled', true);
+                              }
                             }}
                             className="h-7 w-14 text-xs font-code tabular-nums bg-background border-white/10"
+                            title="0 = No strike limit (hunt until win)"
                           />
                           <Switch
                             checked={config.isHunterEnabled}

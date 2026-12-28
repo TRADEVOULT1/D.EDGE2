@@ -541,6 +541,37 @@ export function stepBacktestRunner(
           isHuntingInReal = true;
         }
       }
+      // Keep Hunter active continuously across Virtual Hook (virtual → real) trades
+      if (config.isLossHookEnabled && config.isHunterEnabled) {
+        if (anyWon) {
+          isHunterActive = false;
+          hunterStrikeCount = 0;
+          lastHunterTrade = null;
+          lastHunterMatchTargets = [];
+        } else {
+          if (!isHunterActive) {
+            isHunterActive = true;
+            lastHunterTrade = { type: firstSettling.type, barrier: firstSettling.barrier };
+            if (firstSettling.type === 'match') {
+              const matchTargets = pendingBatch
+                .map((t) => t.barrier)
+                .filter((b): b is number => typeof b === 'number' && !Number.isNaN(b));
+              if (matchTargets.length > 0) {
+                lastHunterMatchTargets = matchTargets;
+              }
+            }
+          }
+          hunterStrikeCount += 1;
+          const hunterLimit = Math.max(0, Math.floor(config.hunterCountLimit ?? 0));
+          if (config.isHunterCountEnabled && hunterLimit > 0 && hunterStrikeCount >= hunterLimit) {
+            hunterPausedThisTick = true;
+            isHunterActive = false;
+            hunterStrikeCount = 0;
+            lastHunterTrade = null;
+            lastHunterMatchTargets = [];
+          }
+        }
+      }
     } else {
       if (anyWon) {
         currentLossStreak = 0;
@@ -624,31 +655,36 @@ export function stepBacktestRunner(
         }
       }
 
-      // Hunter Protocol check (activates on loss, pauses on win or when strike limit is reached)
+      // Hunter Protocol check (activates on loss, stays strictly locked on the losing contract,
+      // counts the triggering loss as strike #1, and stops on win or when strike limit is reached)
       if (!hitMaxMtgReset && config.isHunterEnabled && !isBatchVirtual) {
         if (anyWon) {
           isHunterActive = false;
           hunterStrikeCount = 0;
+          lastHunterTrade = null;
+          lastHunterMatchTargets = [];
         } else {
-          const wasHunterStrike = firstSettling.isHunter;
-          isHunterActive = true;
-          lastHunterTrade = { type: firstSettling.type, barrier: firstSettling.barrier };
-          if (firstSettling.type === 'match') {
-            const matchTargets = pendingBatch
-              .map((t) => t.barrier)
-              .filter((b): b is number => typeof b === 'number' && !Number.isNaN(b));
-            if (matchTargets.length > 0) {
-              lastHunterMatchTargets = matchTargets;
+          if (!isHunterActive) {
+            isHunterActive = true;
+            lastHunterTrade = { type: firstSettling.type, barrier: firstSettling.barrier };
+            if (firstSettling.type === 'match') {
+              const matchTargets = pendingBatch
+                .map((t) => t.barrier)
+                .filter((b): b is number => typeof b === 'number' && !Number.isNaN(b));
+              if (matchTargets.length > 0) {
+                lastHunterMatchTargets = matchTargets;
+              }
             }
           }
-          if (wasHunterStrike) {
-            hunterStrikeCount += 1;
-            if (config.isHunterCountEnabled && hunterStrikeCount >= Math.max(1, config.hunterCountLimit || 3)) {
-              // Pause Hunter and wait for the next strategy signal instead of stopping the backtest
-              hunterPausedThisTick = true;
-              isHunterActive = false;
-              hunterStrikeCount = 0;
-            }
+          hunterStrikeCount += 1;
+          const hunterLimit = Math.max(0, Math.floor(config.hunterCountLimit ?? 0));
+          if (config.isHunterCountEnabled && hunterLimit > 0 && hunterStrikeCount >= hunterLimit) {
+            // Pause Hunter and wait for the next strategy signal instead of stopping the backtest
+            hunterPausedThisTick = true;
+            isHunterActive = false;
+            hunterStrikeCount = 0;
+            lastHunterTrade = null;
+            lastHunterMatchTargets = [];
           }
         }
       }
@@ -703,7 +739,8 @@ export function stepBacktestRunner(
       config.isVirtualShiftsEnabled &&
       isVirtualShifted;
     const nextTradeIsVirtual = useVirtualHook || useVirtualShift;
-    const hunterKickstarted = config.isHunterEnabled && isHunterActive && !nextTradeIsVirtual;
+    const hunterKickstarted =
+      config.isHunterEnabled && isHunterActive && (!nextTradeIsVirtual || useVirtualHook);
     let signalsToPlace: Array<{ type: 'even' | 'odd' | 'over' | 'under' | 'match'; barrier?: number }> = [];
 
     if (isDigitMatch && (config.matchStrategy ?? 'scanner') === 'scanner') {
@@ -712,8 +749,6 @@ export function stepBacktestRunner(
       if (hunterKickstarted) {
         if (lastHunterMatchTargets.length > 0) {
           matchTargets = lastHunterMatchTargets;
-        } else if (scan.missing.length > 0) {
-          matchTargets = scan.missing.slice(0, scan.analyzeCount);
         }
       } else if (scan.ready) {
         matchTargets = scan.targets;
@@ -728,7 +763,7 @@ export function stepBacktestRunner(
       if (hunterKickstarted) {
         // Keep signal key synced while Hunter strikes so a win or pause waits for a fresh signal
         aiLastSignalKey = rawSignalKey;
-        const chosen = lastHunterTrade || rawSignal;
+        const chosen = lastHunterTrade;
         if (chosen) signalsToPlace = [chosen];
       } else if (!rawSignalKey) {
         aiLastSignalKey = null;
@@ -738,7 +773,7 @@ export function stepBacktestRunner(
       }
     } else {
       const chosen = hunterKickstarted
-        ? lastHunterTrade || evaluateStrategySignal(idx, pack, config, discoveredPatterns, aiGaps)
+        ? lastHunterTrade
         : evaluateStrategySignal(idx, pack, config, discoveredPatterns, aiGaps);
       if (chosen) signalsToPlace = [chosen];
     }
@@ -803,11 +838,13 @@ export function stepBacktestRunner(
       }
 
       if (!stopForMaxStake) {
-        lastHunterTrade = { type: primarySig.type, barrier: primarySig.barrier };
-        if (primarySig.type === 'match') {
-          lastHunterMatchTargets = signalsToPlace
-            .map((s) => s.barrier)
-            .filter((b): b is number => typeof b === 'number' && !Number.isNaN(b));
+        if ((!nextTradeIsVirtual || useVirtualHook) && !isHunterActive) {
+          lastHunterTrade = { type: primarySig.type, barrier: primarySig.barrier };
+          if (primarySig.type === 'match') {
+            lastHunterMatchTargets = signalsToPlace
+              .map((s) => s.barrier)
+              .filter((b): b is number => typeof b === 'number' && !Number.isNaN(b));
+          }
         }
         openTrades = signalsToPlace.map((sig, si) => {
           const sigRatio =
@@ -994,7 +1031,7 @@ export async function runFullBacktestAnalysisAsync(params: {
   const mtgMult = Math.max(1, config.martingaleMultiplier || 2.1);
   const ratioSwitch = Math.max(1, config.ratioConsecutivesToSwitch || 3);
   const ratioStep = Math.max(1, config.ratioStepRecovery || 3);
-  const hunterLimit = Math.max(1, config.hunterCountLimit || 3);
+  const hunterLimit = Math.max(0, Math.floor(config.hunterCountLimit ?? 0));
   const shiftThreshold = Math.max(1, config.virtualShiftsThreshold || 2);
   const hookThreshold = Math.max(1, config.lossHookThreshold || 1);
 
@@ -1214,6 +1251,36 @@ export async function runFullBacktestAnalysisAsync(params: {
             isHuntingInReal = true;
           }
         }
+        // Keep Hunter active continuously across Virtual Hook (virtual → real) trades
+        if (config.isLossHookEnabled && config.isHunterEnabled) {
+          if (anyWon) {
+            isHunterActive = false;
+            hunterStrikeCount = 0;
+            lastHunterTrade = null;
+            lastHunterMatchTargets = [];
+          } else {
+            if (!isHunterActive) {
+              isHunterActive = true;
+              lastHunterTrade = { type: firstSettling.type, barrier: firstSettling.barrier };
+              if (firstSettling.type === 'match') {
+                const matchTargets = pendingBatch
+                  .map((t) => t.barrier)
+                  .filter((b): b is number => typeof b === 'number' && !Number.isNaN(b));
+                if (matchTargets.length > 0) {
+                  lastHunterMatchTargets = matchTargets;
+                }
+              }
+            }
+            hunterStrikeCount += 1;
+            if (config.isHunterCountEnabled && hunterLimit > 0 && hunterStrikeCount >= hunterLimit) {
+              hunterPausedThisTick = true;
+              isHunterActive = false;
+              hunterStrikeCount = 0;
+              lastHunterTrade = null;
+              lastHunterMatchTargets = [];
+            }
+          }
+        }
       } else {
         if (anyWon) {
           currentLossStreak = 0;
@@ -1299,25 +1366,28 @@ export async function runFullBacktestAnalysisAsync(params: {
           if (anyWon) {
             isHunterActive = false;
             hunterStrikeCount = 0;
+            lastHunterTrade = null;
+            lastHunterMatchTargets = [];
           } else {
-            const wasHunterStrike = firstSettling.isHunter;
-            isHunterActive = true;
-            lastHunterTrade = { type: firstSettling.type, barrier: firstSettling.barrier };
-            if (firstSettling.type === 'match') {
-              const matchTargets = pendingBatch
-                .map((t) => t.barrier)
-                .filter((b): b is number => typeof b === 'number' && !Number.isNaN(b));
-              if (matchTargets.length > 0) {
-                lastHunterMatchTargets = matchTargets;
+            if (!isHunterActive) {
+              isHunterActive = true;
+              lastHunterTrade = { type: firstSettling.type, barrier: firstSettling.barrier };
+              if (firstSettling.type === 'match') {
+                const matchTargets = pendingBatch
+                  .map((t) => t.barrier)
+                  .filter((b): b is number => typeof b === 'number' && !Number.isNaN(b));
+                if (matchTargets.length > 0) {
+                  lastHunterMatchTargets = matchTargets;
+                }
               }
             }
-            if (wasHunterStrike) {
-              hunterStrikeCount += 1;
-              if (config.isHunterCountEnabled && hunterStrikeCount >= hunterLimit) {
-                hunterPausedThisTick = true;
-                isHunterActive = false;
-                hunterStrikeCount = 0;
-              }
+            hunterStrikeCount += 1;
+            if (config.isHunterCountEnabled && hunterLimit > 0 && hunterStrikeCount >= hunterLimit) {
+              hunterPausedThisTick = true;
+              isHunterActive = false;
+              hunterStrikeCount = 0;
+              lastHunterTrade = null;
+              lastHunterMatchTargets = [];
             }
           }
         }
@@ -1366,21 +1436,22 @@ export async function runFullBacktestAnalysisAsync(params: {
         config.isVirtualShiftsEnabled &&
         isVirtualShifted;
       const nextTradeIsVirtual = useVirtualHook || useVirtualShift;
-      const hunterKickstarted = config.isHunterEnabled && isHunterActive && !nextTradeIsVirtual;
+      const hunterKickstarted =
+        config.isHunterEnabled && isHunterActive && (!nextTradeIsVirtual || useVirtualHook);
       let signalsToPlace: Array<{ type: 'even' | 'odd' | 'over' | 'under' | 'match'; barrier?: number }> = [];
 
       if (matchIsScanner) {
         let targets: number[] = [];
-        if (hunterKickstarted && lastHunterMatchTargets.length > 0) {
-          targets = lastHunterMatchTargets;
+        if (hunterKickstarted) {
+          if (lastHunterMatchTargets.length > 0) {
+            targets = lastHunterMatchTargets;
+          }
         } else if (nextCursor >= matchWindowSize) {
           const missing: number[] = [];
           for (let d = 0; d <= 9; d++) {
             if (matchWindowCounts[d] === 0) missing.push(d);
           }
-          if (hunterKickstarted) {
-            if (missing.length > 0) targets = missing.slice(0, matchAnalyzeCount);
-          } else if (missing.length >= matchAnalyzeCount) {
+          if (missing.length >= matchAnalyzeCount) {
             targets = missing.slice(0, matchAnalyzeCount);
           }
         }
@@ -1393,7 +1464,7 @@ export async function runFullBacktestAnalysisAsync(params: {
 
         if (hunterKickstarted) {
           aiLastSignalKey = rawSignalKey;
-          const chosen = lastHunterTrade || rawSignal;
+          const chosen = lastHunterTrade;
           if (chosen) signalsToPlace = [chosen];
         } else if (!rawSignalKey) {
           aiLastSignalKey = null;
@@ -1403,7 +1474,7 @@ export async function runFullBacktestAnalysisAsync(params: {
         }
       } else {
         const chosen = hunterKickstarted
-          ? lastHunterTrade || evalSignalAt(idx, discoveredPatterns, aiGaps)
+          ? lastHunterTrade
           : evalSignalAt(idx, discoveredPatterns, aiGaps);
         if (chosen) signalsToPlace = [chosen];
       }
@@ -1461,11 +1532,13 @@ export async function runFullBacktestAnalysisAsync(params: {
         }
 
         if (!stopForMaxStake) {
-          lastHunterTrade = { type: primarySig.type, barrier: primarySig.barrier };
-          if (primarySig.type === 'match') {
-            lastHunterMatchTargets = signalsToPlace
-              .map((s) => s.barrier)
-              .filter((b): b is number => typeof b === 'number' && !Number.isNaN(b));
+          if ((!nextTradeIsVirtual || useVirtualHook) && !isHunterActive) {
+            lastHunterTrade = { type: primarySig.type, barrier: primarySig.barrier };
+            if (primarySig.type === 'match') {
+              lastHunterMatchTargets = signalsToPlace
+                .map((s) => s.barrier)
+                .filter((b): b is number => typeof b === 'number' && !Number.isNaN(b));
+            }
           }
           openTrades = signalsToPlace.map((sig, si) => {
             const sigRatio = si === 0 ? ratio : getCachedRatio(sig.type, sig.barrier);

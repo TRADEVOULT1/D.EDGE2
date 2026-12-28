@@ -579,7 +579,7 @@ function simulateFastOnSignals(params: {
   const mtgMult = Math.max(1, config.martingaleMultiplier || 2.1);
   const ratioSwitch = Math.max(1, config.ratioConsecutivesToSwitch || 3);
   const ratioStep = Math.max(1, config.ratioStepRecovery || 3);
-  const hunterLimit = Math.max(1, config.hunterCountLimit || 3);
+  const hunterLimit = Math.max(0, Math.floor(config.hunterCountLimit ?? 0));
   const hookThreshold = Math.max(1, config.lossHookThreshold || 1);
   const shiftThreshold = Math.max(1, config.virtualShiftsThreshold || 2);
   const tpTarget = Math.max(0, constraints.takeProfit || 0);
@@ -720,6 +720,32 @@ function simulateFastOnSignals(params: {
             isHuntingInReal = true;
           }
         }
+        // Keep Hunter active continuously across Virtual Hook (virtual → real) trades
+        if (config.isLossHookEnabled && config.isHunterEnabled) {
+          if (anyWon) {
+            isHunterActive = false;
+            hunterStrikeCount = 0;
+            lastHunterCode = -1;
+            lastHunterMask = 0;
+          } else {
+            if (!isHunterActive) {
+              isHunterActive = true;
+              if (isMatchScanner) {
+                lastHunterMask = openMask;
+              } else {
+                lastHunterCode = openCode;
+              }
+            }
+            hunterStrikeCount += 1;
+            if (config.isHunterCountEnabled && hunterLimit > 0 && hunterStrikeCount >= hunterLimit) {
+              hunterPausedThisTick = true;
+              isHunterActive = false;
+              hunterStrikeCount = 0;
+              lastHunterCode = -1;
+              lastHunterMask = 0;
+            }
+          }
+        }
       } else {
         if (openStake > maxStake) maxStake = openStake;
         if (openStake > fullPackPeakStake) fullPackPeakStake = openStake;
@@ -858,21 +884,24 @@ function simulateFastOnSignals(params: {
           if (anyWon) {
             isHunterActive = false;
             hunterStrikeCount = 0;
+            lastHunterCode = -1;
+            lastHunterMask = 0;
           } else {
-            const wasHunterStrike = openIsHunter;
-            isHunterActive = true;
-            if (isMatchScanner) {
-              lastHunterMask = openMask;
-            } else {
-              lastHunterCode = openCode;
-            }
-            if (wasHunterStrike) {
-              hunterStrikeCount += 1;
-              if (config.isHunterCountEnabled && hunterStrikeCount >= hunterLimit) {
-                hunterPausedThisTick = true;
-                isHunterActive = false;
-                hunterStrikeCount = 0;
+            if (!isHunterActive) {
+              isHunterActive = true;
+              if (isMatchScanner) {
+                lastHunterMask = openMask;
+              } else {
+                lastHunterCode = openCode;
               }
+            }
+            hunterStrikeCount += 1;
+            if (config.isHunterCountEnabled && hunterLimit > 0 && hunterStrikeCount >= hunterLimit) {
+              hunterPausedThisTick = true;
+              isHunterActive = false;
+              hunterStrikeCount = 0;
+              lastHunterCode = -1;
+              lastHunterMask = 0;
             }
           }
         }
@@ -903,6 +932,7 @@ function simulateFastOnSignals(params: {
           isVirtualShifted = false;
           isHunterActive = false;
           hunterStrikeCount = 0;
+          lastHunterCode = -1;
           lastHunterMask = 0;
           isHuntingInReal = false;
           consecutiveVirtualLosses = 0;
@@ -925,6 +955,7 @@ function simulateFastOnSignals(params: {
           isVirtualShifted = false;
           isHunterActive = false;
           hunterStrikeCount = 0;
+          lastHunterCode = -1;
           lastHunterMask = 0;
           isHuntingInReal = false;
           consecutiveVirtualLosses = 0;
@@ -943,7 +974,8 @@ function simulateFastOnSignals(params: {
         config.isVirtualShiftsEnabled &&
         isVirtualShifted;
       const nextTradeIsVirtual = useVirtualHook || useVirtualShift;
-      const hunterKickstarted = config.isHunterEnabled && isHunterActive && !nextTradeIsVirtual;
+      const hunterKickstarted =
+        config.isHunterEnabled && isHunterActive && (!nextTradeIsVirtual || useVirtualHook);
 
       let chosenCode = -1;
       let chosenMask = 0;
@@ -951,7 +983,7 @@ function simulateFastOnSignals(params: {
 
       if (isMatchScanner) {
         if (hunterKickstarted) {
-          chosenMask = lastHunterMask !== 0 ? lastHunterMask : (matchFallbackMasks?.[idx] ?? 0);
+          chosenMask = lastHunterMask;
         } else {
           chosenMask = matchReadyMasks[idx];
         }
@@ -969,7 +1001,7 @@ function simulateFastOnSignals(params: {
         if (isAiTrade) {
           if (hunterKickstarted) {
             aiLastSignalCode = rawCode;
-            chosenCode = lastHunterCode !== -1 ? lastHunterCode : rawCode;
+            chosenCode = lastHunterCode;
           } else if (rawCode === -1) {
             aiLastSignalCode = -1;
           } else if (aiLastSignalCode !== rawCode) {
@@ -977,7 +1009,7 @@ function simulateFastOnSignals(params: {
             chosenCode = rawCode;
           }
         } else {
-          chosenCode = hunterKickstarted ? (lastHunterCode !== -1 ? lastHunterCode : rawCode) : rawCode;
+          chosenCode = hunterKickstarted ? lastHunterCode : rawCode;
         }
       }
 
@@ -1053,10 +1085,14 @@ function simulateFastOnSignals(params: {
         }
 
         if (isMatchScanner) {
-          lastHunterMask = chosenMask;
+          if ((!nextTradeIsVirtual || useVirtualHook) && !isHunterActive) {
+            lastHunterMask = chosenMask;
+          }
           openMask = chosenMask;
         } else {
-          lastHunterCode = chosenCode;
+          if ((!nextTradeIsVirtual || useVirtualHook) && !isHunterActive) {
+            lastHunterCode = chosenCode;
+          }
           openCode = chosenCode;
         }
         openStake = nextStake;
