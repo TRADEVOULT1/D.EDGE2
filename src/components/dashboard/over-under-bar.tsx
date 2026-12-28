@@ -4,6 +4,7 @@
 import React, { useMemo } from 'react';
 import { useDeriv } from '@/components/deriv-provider';
 import { TrendingUp, TrendingDown, Activity, CircleDot, Binary } from 'lucide-react';
+import { getMarketPrecision } from '@/lib/simulation-engine';
 import { cn } from '@/lib/utils';
 
 export function OverUnderBar() {
@@ -31,7 +32,7 @@ export function OverUnderBar() {
     const overBarrier = parseInt(overBarrierStr);
     const underBarrier = parseInt(underBarrierStr);
     
-    const precision = selectedSymbol.includes('100') ? 2 : 3;
+    const precision = getMarketPrecision(selectedSymbol);
     
     let leftCount = 0;
     let rightCount = 0;

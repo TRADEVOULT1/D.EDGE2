@@ -84,10 +84,39 @@ export function formatContractLabel(type: string, barrier?: number | string): st
   return clean || 'CONTRACT';
 }
 
+const liveMarketPrecisions: Record<string, number> = {};
+
+/**
+ * Registers authoritative decimal precisions derived from Deriv WebSocket active_symbols pip values.
+ */
+export function registerMarketPrecisions(
+  markets: Array<{ symbol?: string; pip?: number }>
+): void {
+  if (!Array.isArray(markets)) return;
+  for (const m of markets) {
+    if (!m?.symbol || !Number.isFinite(m.pip) || (m.pip as number) <= 0) continue;
+    const pip = m.pip as number;
+    const decimals = pip >= 1 ? 0 : Math.min(8, Math.max(0, Math.round(-Math.log10(pip))));
+    liveMarketPrecisions[m.symbol.toUpperCase()] = decimals;
+  }
+}
+
 export function getMarketPrecision(symbol: string): number {
   const s = (symbol || '').toUpperCase();
+  if (s in liveMarketPrecisions) return liveMarketPrecisions[s];
+
+  // Newer 1s Volatility indices (15, 30, 90) quote to 3 decimal places
+  if (s === '1HZ15V' || s === '1HZ30V' || s === '1HZ90V') return 3;
+  // Standard 1s Volatility indices quote to 2 decimal places
   if (s.startsWith('1HZ')) return 2;
-  if (s.includes('100')) return 2;
+  // Daily Reset Bull & Bear markets quote to 4 decimal places
+  if (s === 'RDBULL' || s === 'RDBEAR') return 4;
+  // Jump indices quote to 2 decimal places
+  if (s.startsWith('JD')) return 2;
+  // Step indices quote to 2 decimal places
+  if (s.startsWith('STPRNG')) return 2;
+  // Standard Volatility indices (2s)
+  if (s === 'R_100' || s.includes('100')) return 2;
   if (s.includes('75') || s.includes('50')) return 4;
   if (s.includes('10') || s.includes('25')) return 3;
   return 2;

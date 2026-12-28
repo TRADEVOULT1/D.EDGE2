@@ -103,6 +103,32 @@ export function TradeHistory({ className }: TradeHistoryProps) {
     return symbol.replace('R_', '').replace('VOL', '').trim();
   };
 
+  const resolveTradeMs = (timestamp?: number, entryEpoch?: number): number | null => {
+    const raw =
+      Number.isFinite(timestamp) && (timestamp as number) > 0
+        ? Number(timestamp)
+        : Number.isFinite(entryEpoch) && (entryEpoch as number) > 0
+          ? Number(entryEpoch)
+          : 0;
+    if (raw <= 0) return null;
+    return raw < 1e12 ? raw * 1000 : raw;
+  };
+
+  const formatTradeTime = (timestamp?: number, entryEpoch?: number): string => {
+    const ms = resolveTradeMs(timestamp, entryEpoch);
+    if (ms === null) return '--:--:--';
+    const d = new Date(ms);
+    return [d.getHours(), d.getMinutes(), d.getSeconds()]
+      .map((n) => String(n).padStart(2, '0'))
+      .join(':');
+  };
+
+  const formatFullTradeTimestamp = (timestamp?: number, entryEpoch?: number): string | undefined => {
+    const ms = resolveTradeMs(timestamp, entryEpoch);
+    if (ms === null) return undefined;
+    return new Date(ms).toLocaleString();
+  };
+
   return (
     <div className={cn("bg-card border border-white/5 rounded-xl overflow-hidden shadow-sm h-full flex flex-col", className)}>
       <div className="px-3 py-2 border-b border-white/5 flex items-center justify-between bg-white/5">
@@ -195,22 +221,31 @@ export function TradeHistory({ className }: TradeHistoryProps) {
         <Table className="w-full table-fixed">
           <TableHeader className="bg-background/90 sticky top-0 z-10 backdrop-blur-md border-b border-white/5">
             <TableRow className="hover:bg-transparent border-white/5 h-7">
-              <TableHead className="text-[8px] font-black uppercase tracking-tighter h-7 text-muted-foreground px-1 w-[20%]">Mkt</TableHead>
-              <TableHead className="text-[8px] font-black uppercase tracking-tighter h-7 text-muted-foreground px-1 w-[25%]">Type</TableHead>
-              <TableHead className="text-[8px] font-black uppercase tracking-tighter h-7 text-muted-foreground px-1 w-[25%] text-center">Stake</TableHead>
-              <TableHead className="text-[8px] font-black uppercase tracking-tighter text-right h-7 text-muted-foreground px-1 w-[30%]">P/L</TableHead>
+              <TableHead className="text-[8px] font-black uppercase tracking-tighter h-7 text-muted-foreground px-1 w-[22%]">Time</TableHead>
+              <TableHead className="text-[8px] font-black uppercase tracking-tighter h-7 text-muted-foreground px-1 w-[14%]">Mkt</TableHead>
+              <TableHead className="text-[8px] font-black uppercase tracking-tighter h-7 text-muted-foreground px-1 w-[20%]">Type</TableHead>
+              <TableHead className="text-[8px] font-black uppercase tracking-tighter h-7 text-muted-foreground px-1 w-[19%] text-center">Stake</TableHead>
+              <TableHead className="text-[8px] font-black uppercase tracking-tighter text-right h-7 text-muted-foreground px-1 w-[25%]">P/L</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {history.length === 0 ? (
               <TableRow className="border-none">
-                <TableCell colSpan={4} className="text-center py-16 text-muted-foreground text-[8px] font-black uppercase italic opacity-40">
+                <TableCell colSpan={5} className="text-center py-16 text-muted-foreground text-[8px] font-black uppercase italic opacity-40">
                   Awaiting...
                 </TableCell>
               </TableRow>
             ) : (
               history.map((trade) => (
                 <TableRow key={trade.id} className="hover:bg-white/5 transition-colors border-white/5 last:border-0 h-9">
+                  <TableCell className="py-1 px-1">
+                    <span
+                      className="font-code text-[8px] sm:text-[9px] font-semibold text-muted-foreground tabular-nums whitespace-nowrap leading-none"
+                      title={formatFullTradeTimestamp(trade.timestamp, trade.entry_epoch)}
+                    >
+                      {formatTradeTime(trade.timestamp, trade.entry_epoch)}
+                    </span>
+                  </TableCell>
                   <TableCell className="py-1 px-1">
                     <span className="font-black text-[9px] uppercase text-foreground leading-none">
                       {formatMarket(trade.symbol)}

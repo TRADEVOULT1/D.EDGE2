@@ -9,7 +9,7 @@ import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import { BrainCircuit, Timer, Play, Square, Zap, Bot, TrendingUp, Loader2, Target as HunterIcon } from 'lucide-react';
-import { calculateSimulationProfit } from '@/lib/simulation-engine';
+import { calculateSimulationProfit, getMarketPrecision } from '@/lib/simulation-engine';
 import { cn } from '@/lib/utils';
 
 const DigitScrambler = () => {
@@ -79,7 +79,7 @@ export function AIAnalysisPanel() {
 
     const tickValues = currentTicks.slice(0, parseInt(ticksCount)).map(t => t.quote);
     const lastDigits = tickValues.map(v => {
-      const precision = selectedSymbol.includes('100') ? 2 : 3;
+      const precision = getMarketPrecision(selectedSymbol);
       const str = v.toFixed(precision);
       return parseInt(str.charAt(str.length - 1));
     });
@@ -237,7 +237,7 @@ export function AIAnalysisPanel() {
                     {(() => {
                       const quote = currentTicks[0]?.quote;
                       if (!quote) return '-';
-                      const precision = selectedSymbol.includes('100') ? 2 : 3;
+                      const precision = getMarketPrecision(selectedSymbol);
                       const str = quote.toFixed(precision);
                       return str.charAt(str.length - 1);
                     })()}

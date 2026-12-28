@@ -5,6 +5,7 @@ import { useDeriv } from '@/components/deriv-provider';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { BarChart3, Binary, Search, AlertCircle, CheckCircle2 } from 'lucide-react';
+import { getMarketPrecision } from '@/lib/simulation-engine';
 import { cn } from '@/lib/utils';
 
 export function DigitMatchAnalysisPanel() {
@@ -18,7 +19,7 @@ export function DigitMatchAnalysisPanel() {
     const counts: Record<number, number> = {};
     for (let i = 0; i < 10; i++) counts[i] = 0;
     
-    const precision = selectedSymbol.includes('100') ? 2 : 3;
+    const precision = getMarketPrecision(selectedSymbol);
     
     stream.forEach(tick => {
       const str = tick.quote.toFixed(precision);

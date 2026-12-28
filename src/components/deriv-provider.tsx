@@ -2,24 +2,19 @@
 "use client";
 
 import React, { createContext, useContext, useEffect, useRef, useState, useCallback, useMemo } from 'react';
-import type { MarketSymbol, Tick, AuthState, TradeHistoryItem, StrategyType, StrategyParams, ExecutionSettings, BalanceOverride, RobotId, DerivContextType, SessionProtocolSettings, TotalPnlState, HistoricalAnalysisResult, SavedToken, DiscoveredPattern, PayoutChecklistEntry, PayoutChecklistSource, BacktestTickPack, BacktestSyncProgress } from '@/lib/deriv-types';
-import { getDigit, getMarketPrecision, settleSimulatedTrade, calculateSimulationProfit, TARGET_NET_YIELDS, calcPayoutRatioFromSettlement, formatContractLabel } from '@/lib/simulation-engine';
+import type { MarketSymbol, Tick, AuthState, TradeHistoryItem, StrategyType, StrategyParams, ExecutionSettings, BalanceOverride, RobotId, DerivContextType, SessionProtocolSettings, TotalPnlState, HistoricalAnalysisResult, SavedToken, DiscoveredPattern, PayoutChecklistEntry, PayoutChecklistSource, BacktestTickPack, BacktestPackMeta, BacktestSyncOptions, BacktestSyncProgress } from '@/lib/deriv-types';
+import { getDigit, getMarketPrecision, registerMarketPrecisions, settleSimulatedTrade, calculateSimulationProfit, TARGET_NET_YIELDS, calcPayoutRatioFromSettlement, formatContractLabel } from '@/lib/simulation-engine';
 import { DEFAULT_RATIO_RECOVERY_STATE, type RatioRecoveryState, calcAutoMartingaleLoss, calcMaxConsecutiveLosses, calcMaxStake, getAutoMartingaleNextStake, getContractYieldKey, getRatioRecoveryNextStake, stepRatioRecoveryState } from '@/lib/ratio-recovery';
 import { analyzeMagicBox } from '@/lib/magic-box-engine';
-import { clearBacktestPackFromStore, getDerivVolatilityLimits, loadBacktestPackFromStore, saveBacktestPackToStore, scanPatternsFromPrices } from '@/lib/backtest-pack';
+import { clearAllSymbolBacktestPacksFromStore, clearBacktestPackFromStore, deleteSymbolBacktestPackFromStore, getDerivVolatilityLimits, listSavedBacktestPackMetas, loadBacktestPackFromStore, loadSymbolBacktestPackFromStore, saveBacktestPackToStore, saveSymbolBacktestPackToStore, scanPatternsFromPrices } from '@/lib/backtest-pack';
+import { FALLBACK_DERIV_MARKETS, filterOptionsSyntheticMarkets } from '@/lib/deriv-markets';
 import { executeDerivTrade, fetchDerivAccounts, requestDerivWsOtp } from '@/lib/deriv-client';
 import { recordClientPayoutSettlement } from '@/lib/payout-checklist-client';
 import { toast } from "@/hooks/use-toast";
 
 const DerivContext = createContext<DerivContextType | undefined>(undefined);
 
-const FALLBACK_MARKETS: MarketSymbol[] = [
-  { symbol: 'R_10', display_name: 'Volatility 10 Index', market_display_name: 'Synthetic Indices', submarket_display_name: 'Random Indices' },
-  { symbol: 'R_25', display_name: 'Volatility 25 Index', market_display_name: 'Synthetic Indices', submarket_display_name: 'Random Indices' },
-  { symbol: 'R_50', display_name: 'Volatility 50 Index', market_display_name: 'Synthetic Indices', submarket_display_name: 'Random Indices' },
-  { symbol: 'R_75', display_name: 'Volatility 75 Index', market_display_name: 'Synthetic Indices', submarket_display_name: 'Random Indices' },
-  { symbol: 'R_100', display_name: 'Volatility 100 Index', market_display_name: 'Synthetic Indices', submarket_display_name: 'Random Indices' },
-];
+registerMarketPrecisions(FALLBACK_DERIV_MARKETS);
 
 const DEFAULT_STRATEGY_PARAMS: StrategyParams = { 
   overBarrier: '4', underBarrier: '5', matchDigit: '0', differDigit: '0', differStrategy: 'static', differDigitsToTrade: '1,7', differEntryTriggers: '1,5,7', continuityContract: 'even_odd', continuityStrategy: 'continuous', continuityPattern1: '', continuityDirection1: 'even', continuityPattern2: '', continuityDirection2: 'odd', matchStrategy: 'scanner', matchDigitsToTrade: '0', matchEntryDigits: '1,5,3,4', matchEntryCount: '1', aiMissingDigitsCount: '3', aiScannerMode: 'over_under', aiGreaterCount: '4', aiLesserCount: '3', magicMultiMarketEnabled: false, magicSelectedMarkets: ['R_10', 'R_25', 'R_50', 'R_75', 'R_100'], magicDominanceDiffThreshold: '0', magicMinAccuracy: '60', isN3MasterEnabled: false, dexTickCount: '1000', dexAnalysisMode: 'even_odd', dexPatternMinLen: '2', dexPatternMaxLen: '4', dexTargetStreak: '5', dexMatchDigit: '0', dexDirection: 'even', dexBarrier: '4', dexMatchPeakDigits: '1'
@@ -74,7 +69,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
   const [authState, setAuthState] = useState<AuthState>({ 
     isLoggedIn: false, isAdmin: false, accounts: [], activeAccountIndex: 0 
   });
-  const [markets, setMarkets] = useState<MarketSymbol[]>(FALLBACK_MARKETS);
+  const [markets, setMarkets] = useState<MarketSymbol[]>(FALLBACK_DERIV_MARKETS);
   const [currentTicks, setCurrentTicks] = useState<Tick[]>([]);
   const [strategyParams, setStrategyParams] = useState<StrategyParams>(DEFAULT_STRATEGY_PARAMS);
   const [executionSettings, setExecutionSettings] = useState<ExecutionSettings>(DEFAULT_EXECUTION_SETTINGS);
@@ -91,6 +86,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
   const [isAnalyzingDex, setIsAnalyzingDex] = useState(false);
   const [isMonitoringDex, setIsMonitoringDex] = useState(false);
   const [backtestPack, setBacktestPack] = useState<BacktestTickPack | null>(null);
+  const [savedBacktestPackMetas, setSavedBacktestPackMetas] = useState<BacktestPackMeta[]>([]);
   const [backtestSyncProgress, setBacktestSyncProgress] = useState<BacktestSyncProgress>(DEFAULT_BACKTEST_SYNC_PROGRESS);
   const [backtestAppendLive, setBacktestAppendLiveState] = useState<boolean>(false);
 
@@ -145,6 +141,8 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
   const lastAiTradeSignalKeyRef = useRef<string | null>(null);
   const lastDexEpochRef = useRef<string | number | null>(null);
   const lastMagicBoxEpochRef = useRef<string | number | null>(null);
+  const latestTickRef = useRef<(Tick & { symbol?: string }) | null>(null);
+  const placeTradeRef = useRef<((params: { type: string; barrier?: number }, tickOverride?: Tick) => Promise<TradeHistoryItem | null>) | null>(null);
   const isUnloadingRef = useRef(false);
   const activeTradeControllersRef = useRef<Set<AbortController>>(new Set());
 
@@ -345,6 +343,11 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         setBacktestPack(stored);
       }
     });
+    listSavedBacktestPackMetas().then((metas) => {
+      if (active) {
+        setSavedBacktestPackMetas(metas);
+      }
+    }).catch(() => {});
     return () => {
       active = false;
       if (backtestPersistTimerRef.current) {
@@ -1325,6 +1328,62 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       return false;
     };
 
+    let hunterPausedThisTick = false;
+    const applyHunterSettlement = (won: boolean, batch: TradeHistoryItem[]) => {
+      if (won) {
+        isHunterActiveRef.current = false;
+        setIsHunterActive(false);
+        isLastTradeHunterRef.current = false;
+        lastHunterTradeRef.current = null;
+        lastHunterMatchTargetsRef.current = [];
+        dexHunterCountRef.current = 0;
+        setDexHunterCount(0);
+        return;
+      }
+
+      if (!isHunterActiveRef.current && batch.length > 0) {
+        const firstTrade = batch[0];
+        lastHunterTradeRef.current = {
+          type: firstTrade.type,
+          barrier: firstTrade.barrier,
+        };
+        if (firstTrade.type === 'match') {
+          const matchTargets = batch
+            .map((t) => t.barrier)
+            .filter((b): b is number => typeof b === 'number' && !Number.isNaN(b));
+          if (matchTargets.length > 0) {
+            lastHunterMatchTargetsRef.current = matchTargets;
+          }
+        }
+      }
+      isHunterActiveRef.current = true;
+      setIsHunterActive(true);
+
+      // 1-based strike counting: initial losing trade counts as strike #1
+      const nextHunterCount = dexHunterCountRef.current + 1;
+      dexHunterCountRef.current = nextHunterCount;
+      setDexHunterCount(nextHunterCount);
+
+      if (settingsRef.current.isHunterCountEnabled) {
+        const rawLimit = parseInt(settingsRef.current.hunterCount || '0', 10);
+        const hunterLimit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 0;
+        if (hunterLimit > 0 && nextHunterCount >= hunterLimit) {
+          hunterPausedThisTick = true;
+          isHunterActiveRef.current = false;
+          setIsHunterActive(false);
+          isLastTradeHunterRef.current = false;
+          lastHunterTradeRef.current = null;
+          lastHunterMatchTargetsRef.current = [];
+          dexHunterCountRef.current = 0;
+          setDexHunterCount(0);
+          toast({
+            title: 'Hunter Strike Limit — Paused',
+            description: `Executed ${nextHunterCount} Hunter strike${nextHunterCount === 1 ? '' : 's'}. Waiting for the next signal to continue trading.`,
+          });
+        }
+      }
+    };
+
     // Protocol State Machine
     const lastTrade = pendingTrades[0];
     if (lastTrade) {
@@ -1345,6 +1404,10 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
           } else {
             consecutiveVirtualLossesRef.current = 0;
             setConsecutiveVirtualLosses(0); // Win in virtual resets streak
+          }
+          // Keep Hunter running seamlessly across Virtual Hook (virtual → real) trades
+          if (isHunterEnabledRef.current) {
+            applyHunterSettlement(won, pendingTrades);
           }
         } else {
           // REAL PHASE LOGIC
@@ -1797,61 +1860,13 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
           description: `${dexMaxMartingaleCount} consecutive losses reached. Stake and recovery reset to default ($${baseStakeDisplay}); history and stats kept intact.`,
         });
       } else if (isHunterEnabledRef.current) {
-        if (anyWon) {
-          // Win immediately pauses Hunter and returns to waiting for the next signal
-          isHunterActiveRef.current = false;
-          setIsHunterActive(false);
-          isLastTradeHunterRef.current = false;
-          dexHunterCountRef.current = 0;
-          setDexHunterCount(0);
-        } else {
-          // Loss kickstarts Hunter (or keeps it active across consecutive losses)
-          const wasHunterStrike = isLastTradeHunterRef.current;
-          isHunterActiveRef.current = true;
-          setIsHunterActive(true);
-
-          if (pendingTrades.length > 0) {
-            const firstTrade = pendingTrades[0];
-            lastHunterTradeRef.current = {
-              type: firstTrade.type,
-              barrier: firstTrade.barrier,
-            };
-            if (firstTrade.type === 'match') {
-              const matchTargets = pendingTrades
-                .map((t) => t.barrier)
-                .filter((b): b is number => typeof b === 'number' && !Number.isNaN(b));
-              if (matchTargets.length > 0) {
-                lastHunterMatchTargetsRef.current = matchTargets;
-              }
-            }
-          }
-
-          if (wasHunterStrike) {
-            const nextHunterCount = dexHunterCountRef.current + 1;
-            dexHunterCountRef.current = nextHunterCount;
-            setDexHunterCount(nextHunterCount);
-
-            if (settingsRef.current.isHunterCountEnabled) {
-              const hunterLimit = Math.max(1, parseInt(settingsRef.current.hunterCount || '3', 10) || 3);
-              if (nextHunterCount >= hunterLimit) {
-                // Pause Hunter and wait for the next strategy signal instead of stopping trading
-                isHunterActiveRef.current = false;
-                setIsHunterActive(false);
-                isLastTradeHunterRef.current = false;
-                dexHunterCountRef.current = 0;
-                setDexHunterCount(0);
-                toast({
-                  title: 'Hunter Strike Limit — Paused',
-                  description: `Executed ${nextHunterCount} Hunter strike${nextHunterCount === 1 ? '' : 's'}. Waiting for the next signal to continue trading.`,
-                });
-              }
-            }
-          }
-        }
+        applyHunterSettlement(anyWon, pendingTrades);
       } else {
         isHunterActiveRef.current = false;
         setIsHunterActive(false);
         isLastTradeHunterRef.current = false;
+        lastHunterTradeRef.current = null;
+        lastHunterMatchTargetsRef.current = [];
       }
 
       lastSettlementWsSeqRef.current = wsBalanceSeqRef.current;
@@ -1870,6 +1885,101 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     }
 
     pendingTradesRef.current = [];
+
+    // Zero-delay Hunter re-entry: immediately fire the next locked strike on the exact
+    // same tick without waiting for Deriv settlement confirmation or a React re-render.
+    if (
+      !hunterPausedThisTick &&
+      isHunterEnabledRef.current &&
+      isHunterActiveRef.current &&
+      !isSessionResettingRef.current &&
+      isConnectedRef.current &&
+      !isUnloadingRef.current &&
+      placeTradeRef.current
+    ) {
+      const activeRobot = activeRobotIdRef.current;
+      const stillMonitoring =
+        activeRobot === 'calculation_dex'
+          ? isMonitoringDexRef.current
+          : activeRobot === 'digit_match' || activeRobot === 'ai_trade'
+            ? isMonitoringRef.current
+            : false;
+      const nextUseVirtualHook =
+        settingsRef.current.isLossHookEnabled && !isHuntingInRealRef.current;
+      const nextUseVirtualShift =
+        !settingsRef.current.isLossHookEnabled &&
+        settingsRef.current.isVirtualShiftsEnabled &&
+        isVirtualShiftedRef.current;
+      const canFireHunterNow = !nextUseVirtualShift || nextUseVirtualHook;
+
+      if (stillMonitoring && canFireHunterNow) {
+        const tickKey = tick.id || tick.epoch;
+        let immediateParams: Array<{ type: string; barrier?: number }> = [];
+
+        if (activeRobot === 'digit_match') {
+          if (strategyParamsRef.current.matchStrategy === 'exit_digit') {
+            const exitDigit = getDigit(tick.quote, activeSym);
+            if (!Number.isNaN(exitDigit)) {
+              immediateParams = [{ type: 'match', barrier: exitDigit }];
+            }
+          } else if (lastHunterMatchTargetsRef.current.length > 0) {
+            immediateParams = lastHunterMatchTargetsRef.current.map((d) => ({
+              type: 'match',
+              barrier: d,
+            }));
+          }
+        } else if (lastHunterTradeRef.current) {
+          immediateParams = [lastHunterTradeRef.current];
+        }
+
+        if (immediateParams.length > 0) {
+          if (activeRobot === 'calculation_dex') {
+            lastDexEpochRef.current = tickKey;
+          } else if (activeRobot === 'digit_match') {
+            lastDigitMatchEpochRef.current = tickKey;
+          } else if (activeRobot === 'ai_trade') {
+            lastAiTradeEpochRef.current = tickKey;
+          }
+          isLastTradeHunterRef.current = true;
+          const placeFn = placeTradeRef.current;
+
+          if (immediateParams.length === 1) {
+            placeFn(immediateParams[0], tick)
+              .then((t) => {
+                const stillOn =
+                  activeRobot === 'calculation_dex'
+                    ? isMonitoringDexRef.current
+                    : isMonitoringRef.current;
+                if (t && !isSessionResettingRef.current && stillOn) {
+                  pendingTradesRef.current = [t];
+                } else {
+                  setIsAutoTrading(false);
+                }
+              })
+              .catch((err) => {
+                console.error('Immediate Hunter strike error:', err);
+                setIsAutoTrading(false);
+              });
+          } else {
+            Promise.all(immediateParams.map((p) => placeFn(p, tick)))
+              .then((trades) => {
+                const valid = trades.filter((t): t is TradeHistoryItem => Boolean(t));
+                if (valid.length > 0 && !isSessionResettingRef.current && isMonitoringRef.current) {
+                  pendingTradesRef.current = valid;
+                } else {
+                  setIsAutoTrading(false);
+                }
+              })
+              .catch((err) => {
+                console.error('Immediate Hunter match strike error:', err);
+                setIsAutoTrading(false);
+              });
+          }
+          return;
+        }
+      }
+    }
+
     setIsAutoTrading(false);
   }, [getContractYield, isContractPayoutFixed, upsertPayoutChecklistEntry, applySyncedBalance]);
 
@@ -2354,17 +2464,25 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
           }
           if (tickSymbol === selectedSymbolRef.current) {
             const newTick = { quote: data.tick.quote, epoch: data.tick.epoch, id: `tick-${data.tick.epoch}` };
+            const isDuplicateEpoch =
+              latestTickRef.current?.symbol === tickSymbol && latestTickRef.current?.epoch === newTick.epoch;
+            latestTickRef.current = { ...newTick, symbol: tickSymbol };
             setCurrentTicks(prev => {
               if (prev.length > 0 && prev[0].epoch === newTick.epoch) return prev;
               return [newTick, ...prev].slice(0, 10000);
             });
-            if (pendingTradesRef.current.length > 0) {
-              const canSettleImmediately = pendingTradesRef.current.every(
-                (t) =>
-                  t.is_virtual_trade ||
-                  isContractPayoutFixed(t.symbol || selectedSymbolRef.current, t.contract_type, t.barrier) ||
-                  (t.contract_id !== undefined && Boolean(derivSettlementCacheRef.current[String(t.contract_id)]))
-              );
+            if (!isDuplicateEpoch && pendingTradesRef.current.length > 0) {
+              // When Hunter is enabled, always settle immediately on the printed live tick
+              // (never wait for Deriv's settlement confirmation or the 1150ms timer).
+              // Deriv's authoritative payout/profit reconciles later in the background.
+              const canSettleImmediately =
+                isHunterEnabledRef.current ||
+                pendingTradesRef.current.every(
+                  (t) =>
+                    t.is_virtual_trade ||
+                    isContractPayoutFixed(t.symbol || selectedSymbolRef.current, t.contract_type, t.barrier) ||
+                    (t.contract_id !== undefined && Boolean(derivSettlementCacheRef.current[String(t.contract_id)]))
+                );
               if (canSettleImmediately) {
                 handleSelfSettlementRef.current(newTick);
               } else {
@@ -2385,8 +2503,10 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         
         if (data.msg_type === 'active_symbols') {
           if (data.active_symbols && Array.isArray(data.active_symbols)) {
-            const filtered = data.active_symbols.filter((s: any) => s && s.symbol && typeof s.symbol === 'string' && s.symbol.startsWith('R_'));
-            setMarkets(filtered.length > 0 ? filtered : FALLBACK_MARKETS);
+            const filtered = filterOptionsSyntheticMarkets(data.active_symbols);
+            const nextMarkets = filtered.length > 0 ? filtered : FALLBACK_DERIV_MARKETS;
+            registerMarketPrecisions(nextMarkets);
+            setMarkets(nextMarkets);
           }
         }
 
@@ -2851,6 +2971,13 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     }));
   }, []);
 
+  const refreshSavedBacktestPackMetas = useCallback(async () => {
+    try {
+      const metas = await listSavedBacktestPackMetas();
+      setSavedBacktestPackMetas(metas);
+    } catch {}
+  }, []);
+
   const clearBacktestPack = useCallback(async () => {
     if (backtestPersistTimerRef.current) {
       clearTimeout(backtestPersistTimerRef.current);
@@ -2860,14 +2987,48 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       try { backtestLiveStreamWsRef.current.close(); } catch {}
       backtestLiveStreamWsRef.current = null;
     }
+    const prevSymbol = backtestPackRef.current?.symbol;
     backtestPackRef.current = null;
     setBacktestPack(null);
     await clearBacktestPackFromStore();
+    if (prevSymbol) {
+      await deleteSymbolBacktestPackFromStore(prevSymbol).catch(() => {});
+    }
+    await refreshSavedBacktestPackMetas();
     setBacktestSyncProgress(DEFAULT_BACKTEST_SYNC_PROGRESS);
     toast({
       title: 'Tick Pack Cleared',
       description: 'Stored historical tick pack has been removed.',
     });
+  }, [refreshSavedBacktestPackMetas]);
+
+  const loadSavedBacktestPack = useCallback(async (symbol: string): Promise<BacktestTickPack | null> => {
+    const pack = await loadSymbolBacktestPackFromStore(symbol);
+    if (!pack) return null;
+    backtestPackRef.current = pack;
+    setBacktestPack(pack);
+    await saveBacktestPackToStore(pack).catch(() => {});
+    await refreshSavedBacktestPackMetas();
+    return pack;
+  }, [refreshSavedBacktestPackMetas]);
+
+  const deleteSavedBacktestPack = useCallback(async (symbol: string): Promise<void> => {
+    await deleteSymbolBacktestPackFromStore(symbol);
+    if (backtestPackRef.current?.symbol === symbol) {
+      backtestPackRef.current = null;
+      setBacktestPack(null);
+      await clearBacktestPackFromStore().catch(() => {});
+    }
+    await refreshSavedBacktestPackMetas();
+  }, [refreshSavedBacktestPackMetas]);
+
+  const clearAllSavedBacktestPacks = useCallback(async (): Promise<void> => {
+    await clearAllSymbolBacktestPacksFromStore();
+    await clearBacktestPackFromStore().catch(() => {});
+    backtestPackRef.current = null;
+    setBacktestPack(null);
+    setSavedBacktestPackMetas([]);
+    setBacktestSyncProgress(DEFAULT_BACKTEST_SYNC_PROGRESS);
   }, []);
 
   const applyBacktestPatternsToDex = useCallback((patterns: DiscoveredPattern[], totalSamples: number) => {
@@ -3020,7 +3181,9 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     return { epochs: outEpochs, quotes: outQuotes };
   };
 
-  const syncBacktestPack = useCallback(async (days: number, symbolOverride?: string): Promise<BacktestTickPack | null> => {
+  const syncBacktestPack = useCallback(async (days: number, symbolOverride?: string, options?: BacktestSyncOptions): Promise<BacktestTickPack | null> => {
+    const saveAsActive = options?.saveAsActive !== false;
+    const silent = options?.silent === true;
     const targetSymbol = symbolOverride || selectedSymbolRef.current;
     const marketMeta = markets.find((m) => m.symbol === targetSymbol);
     const limitInfo = getDerivVolatilityLimits(targetSymbol, marketMeta?.display_name);
@@ -3070,11 +3233,13 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         statusMessage: 'Connection failed',
         error: 'Unable to reach Deriv WebSocket archive. Check your connection and try again.',
       }));
-      toast({
-        variant: 'destructive',
-        title: 'WebSocket Disconnected',
-        description: 'Connect to Deriv WebSocket before syncing historical tick pack.',
-      });
+      if (!silent) {
+        toast({
+          variant: 'destructive',
+          title: 'WebSocket Disconnected',
+          description: 'Connect to Deriv WebSocket before syncing historical tick pack.',
+        });
+      }
       return null;
     }
 
@@ -3382,9 +3547,14 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         liveAddedTicks: 0,
       };
 
-      backtestPackRef.current = pack;
-      setBacktestPack(pack);
-      await saveBacktestPackToStore(pack);
+      if (saveAsActive) {
+        backtestPackRef.current = pack;
+        setBacktestPack(pack);
+        await saveBacktestPackToStore(pack);
+      } else {
+        await saveSymbolBacktestPackToStore(pack);
+      }
+      await refreshSavedBacktestPackMetas();
 
       const elapsedSec = Math.max(0.1, (performance.now() - syncStartedAt) / 1000);
       const finalCoveredSeconds = pack.endEpoch - pack.startEpoch;
@@ -3409,12 +3579,14 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         error: null,
       });
 
-      toast({
-        title: hitArchiveCeiling ? 'Tick Pack Synced (Archive Limit)' : 'Tick Pack Synchronized',
-        description: hitArchiveCeiling
-          ? `Deriv only returned ${finalSpanText} (${pack.tickCount.toLocaleString()} real ticks in ${elapsedSec.toFixed(1)}s) out of ${clampedDays}d requested for ${pack.marketName}. All available history has been saved.`
-          : `Collected ${pack.tickCount.toLocaleString()} real Deriv ticks covering ${finalSpanText} (${clampedDays}d) in ${elapsedSec.toFixed(1)}s for ${pack.marketName}.`,
-      });
+      if (!silent) {
+        toast({
+          title: hitArchiveCeiling ? 'Tick Pack Synced (Archive Limit)' : 'Tick Pack Synchronized',
+          description: hitArchiveCeiling
+            ? `Deriv only returned ${finalSpanText} (${pack.tickCount.toLocaleString()} real ticks in ${elapsedSec.toFixed(1)}s) out of ${clampedDays}d requested for ${pack.marketName}. All available history has been saved.`
+            : `Collected ${pack.tickCount.toLocaleString()} real Deriv ticks covering ${finalSpanText} (${clampedDays}d) in ${elapsedSec.toFixed(1)}s for ${pack.marketName}.`,
+        });
+      }
 
       return pack;
     } catch (err: any) {
@@ -3426,18 +3598,22 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         statusMessage: 'Sync failed',
         error: errMsg,
       }));
-      toast({
-        variant: 'destructive',
-        title: 'Backtest Sync Error',
-        description: errMsg,
-      });
+      if (!silent) {
+        toast({
+          variant: 'destructive',
+          title: 'Backtest Sync Error',
+          description: errMsg,
+        });
+      }
       return null;
     } finally {
       workersToClose.forEach((w) => w.close());
     }
-  }, [markets, createIsolatedHistorySocket, sendBacktestHistoryOnSocket]);
+  }, [markets, createIsolatedHistorySocket, sendBacktestHistoryOnSocket, refreshSavedBacktestPackMetas]);
 
-  const syncBacktestPackByCount = useCallback(async (count: number, symbolOverride?: string): Promise<BacktestTickPack | null> => {
+  const syncBacktestPackByCount = useCallback(async (count: number, symbolOverride?: string, options?: BacktestSyncOptions): Promise<BacktestTickPack | null> => {
+    const saveAsActive = options?.saveAsActive !== false;
+    const silent = options?.silent === true;
     const targetSymbol = symbolOverride || selectedSymbolRef.current;
     const marketMeta = markets.find((m) => m.symbol === targetSymbol);
     const limitInfo = getDerivVolatilityLimits(targetSymbol, marketMeta?.display_name);
@@ -3484,11 +3660,13 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         statusMessage: 'Connection failed',
         error: 'Unable to reach Deriv WebSocket archive. Check your connection and try again.',
       }));
-      toast({
-        variant: 'destructive',
-        title: 'WebSocket Disconnected',
-        description: 'Connect to Deriv WebSocket before syncing historical ticks.',
-      });
+      if (!silent) {
+        toast({
+          variant: 'destructive',
+          title: 'WebSocket Disconnected',
+          description: 'Connect to Deriv WebSocket before syncing historical ticks.',
+        });
+      }
       return null;
     }
 
@@ -3753,9 +3931,14 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         liveAddedTicks: 0,
       };
 
-      backtestPackRef.current = pack;
-      setBacktestPack(pack);
-      await saveBacktestPackToStore(pack);
+      if (saveAsActive) {
+        backtestPackRef.current = pack;
+        setBacktestPack(pack);
+        await saveBacktestPackToStore(pack);
+      } else {
+        await saveSymbolBacktestPackToStore(pack);
+      }
+      await refreshSavedBacktestPackMetas();
 
       setBacktestSyncProgress({
         isSyncing: false,
@@ -3770,10 +3953,12 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         error: null,
       });
 
-      toast({
-        title: 'Tick Pack Synchronized',
-        description: `Loaded the latest ${pack.tickCount.toLocaleString()} real Deriv ticks in ${elapsedSec.toFixed(1)}s for ${pack.marketName}.`,
-      });
+      if (!silent) {
+        toast({
+          title: 'Tick Pack Synchronized',
+          description: `Loaded the latest ${pack.tickCount.toLocaleString()} real Deriv ticks in ${elapsedSec.toFixed(1)}s for ${pack.marketName}.`,
+        });
+      }
 
       return pack;
     } catch (err: any) {
@@ -3785,25 +3970,31 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         statusMessage: 'Sync failed',
         error: errMsg,
       }));
-      toast({
-        variant: 'destructive',
-        title: 'Backtest Sync Error',
-        description: errMsg,
-      });
+      if (!silent) {
+        toast({
+          variant: 'destructive',
+          title: 'Backtest Sync Error',
+          description: errMsg,
+        });
+      }
       return null;
     } finally {
       workersToClose.forEach((w) => w.close());
     }
-  }, [markets, createIsolatedHistorySocket, sendBacktestHistoryOnSocket]);
+  }, [markets, createIsolatedHistorySocket, sendBacktestHistoryOnSocket, refreshSavedBacktestPackMetas]);
 
-  const syncBacktestPackByDate = useCallback(async (dateIso: string, symbolOverride?: string): Promise<BacktestTickPack | null> => {
+  const syncBacktestPackByDate = useCallback(async (dateIso: string, symbolOverride?: string, options?: BacktestSyncOptions): Promise<BacktestTickPack | null> => {
+    const saveAsActive = options?.saveAsActive !== false;
+    const silent = options?.silent === true;
     const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateIso || '').trim());
     if (!match) {
-      toast({
-        variant: 'destructive',
-        title: 'Invalid Date',
-        description: 'Please select a valid calendar date to download tick history.',
-      });
+      if (!silent) {
+        toast({
+          variant: 'destructive',
+          title: 'Invalid Date',
+          description: 'Please select a valid calendar date to download tick history.',
+        });
+      }
       return null;
     }
 
@@ -3884,11 +4075,13 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         statusMessage: 'Connection failed',
         error: 'Unable to reach Deriv WebSocket archive. Check your connection and try again.',
       }));
-      toast({
-        variant: 'destructive',
-        title: 'WebSocket Disconnected',
-        description: 'Connect to Deriv WebSocket before syncing historical tick pack.',
-      });
+      if (!silent) {
+        toast({
+          variant: 'destructive',
+          title: 'WebSocket Disconnected',
+          description: 'Connect to Deriv WebSocket before syncing historical tick pack.',
+        });
+      }
       return null;
     }
 
@@ -4118,9 +4311,14 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         liveAddedTicks: 0,
       };
 
-      backtestPackRef.current = pack;
-      setBacktestPack(pack);
-      await saveBacktestPackToStore(pack);
+      if (saveAsActive) {
+        backtestPackRef.current = pack;
+        setBacktestPack(pack);
+        await saveBacktestPackToStore(pack);
+      } else {
+        await saveSymbolBacktestPackToStore(pack);
+      }
+      await refreshSavedBacktestPackMetas();
 
       setBacktestSyncProgress({
         isSyncing: false,
@@ -4137,12 +4335,14 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         error: null,
       });
 
-      toast({
-        title: hitArchiveCeiling ? `${displayDate} Synced (Partial Archive)` : `${displayDate} Tick Pack Synced`,
-        description: hitArchiveCeiling
-          ? `Deriv returned ${pack.tickCount.toLocaleString()} real ticks (${finalCoveredHours}h) in ${elapsedSec.toFixed(1)}s for ${displayDate} on ${pack.marketName}. All available history was saved.`
-          : `Collected ${pack.tickCount.toLocaleString()} real Deriv ticks for ${displayDate} (${finalCoveredHours}h) in ${elapsedSec.toFixed(1)}s on ${pack.marketName}.`,
-      });
+      if (!silent) {
+        toast({
+          title: hitArchiveCeiling ? `${displayDate} Synced (Partial Archive)` : `${displayDate} Tick Pack Synced`,
+          description: hitArchiveCeiling
+            ? `Deriv returned ${pack.tickCount.toLocaleString()} real ticks (${finalCoveredHours}h) in ${elapsedSec.toFixed(1)}s for ${displayDate} on ${pack.marketName}. All available history was saved.`
+            : `Collected ${pack.tickCount.toLocaleString()} real Deriv ticks for ${displayDate} (${finalCoveredHours}h) in ${elapsedSec.toFixed(1)}s on ${pack.marketName}.`,
+        });
+      }
 
       return pack;
     } catch (err: any) {
@@ -4154,16 +4354,99 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         statusMessage: 'Sync failed',
         error: errMsg,
       }));
-      toast({
-        variant: 'destructive',
-        title: 'Backtest Sync Error',
-        description: errMsg,
-      });
+      if (!silent) {
+        toast({
+          variant: 'destructive',
+          title: 'Backtest Sync Error',
+          description: errMsg,
+        });
+      }
       return null;
     } finally {
       workersToClose.forEach((w) => w.close());
     }
-  }, [markets, createIsolatedHistorySocket, sendBacktestHistoryOnSocket]);
+  }, [markets, createIsolatedHistorySocket, sendBacktestHistoryOnSocket, refreshSavedBacktestPackMetas]);
+
+  const syncMultipleBacktestPacks = useCallback(async ({
+    symbols,
+    mode,
+    days = 1,
+    count = 1000,
+    dateIso = '',
+    onMarketProgress,
+  }: {
+    symbols: string[];
+    mode: 'days' | 'count' | 'date';
+    days?: number;
+    count?: number;
+    dateIso?: string;
+    onMarketProgress?: (info: {
+      index: number;
+      total: number;
+      symbol: string;
+      status: 'downloading' | 'done' | 'error';
+      tickCount?: number;
+      error?: string;
+    }) => void;
+  }): Promise<BacktestTickPack[]> => {
+    const uniqueSymbols = Array.from(new Set(symbols.map((s) => s.trim()).filter(Boolean)));
+    const results: BacktestTickPack[] = [];
+    for (let i = 0; i < uniqueSymbols.length; i++) {
+      const symbol = uniqueSymbols[i];
+      if (i > 0 && backtestAbortRef.current.aborted) {
+        break;
+      }
+      onMarketProgress?.({ index: i, total: uniqueSymbols.length, symbol, status: 'downloading' });
+      try {
+        let pack: BacktestTickPack | null = null;
+        const opts: BacktestSyncOptions = { saveAsActive: false, silent: true };
+        if (mode === 'days') {
+          pack = await syncBacktestPack(days, symbol, opts);
+        } else if (mode === 'count') {
+          pack = await syncBacktestPackByCount(count, symbol, opts);
+        } else {
+          pack = await syncBacktestPackByDate(dateIso, symbol, opts);
+        }
+        if (backtestAbortRef.current.aborted && !pack) {
+          break;
+        }
+        if (pack) {
+          results.push(pack);
+          onMarketProgress?.({
+            index: i,
+            total: uniqueSymbols.length,
+            symbol,
+            status: 'done',
+            tickCount: pack.tickCount,
+          });
+        } else {
+          onMarketProgress?.({
+            index: i,
+            total: uniqueSymbols.length,
+            symbol,
+            status: 'error',
+            error: 'No ticks returned from Deriv archive',
+          });
+        }
+      } catch (err: any) {
+        onMarketProgress?.({
+          index: i,
+          total: uniqueSymbols.length,
+          symbol,
+          status: 'error',
+          error: err?.message || 'Download failed',
+        });
+      }
+    }
+    if (results.length > 0 && !backtestPackRef.current) {
+      const first = results[0];
+      backtestPackRef.current = first;
+      setBacktestPack(first);
+      await saveBacktestPackToStore(first).catch(() => {});
+    }
+    await refreshSavedBacktestPackMetas();
+    return results;
+  }, [syncBacktestPack, syncBacktestPackByCount, syncBacktestPackByDate, refreshSavedBacktestPackMetas]);
 
   // Dedicated v3 live tick stream for Backtest "Add to Live Stream" when primary socket isn't streaming that symbol
   const backtestPackSymbol = backtestPack?.symbol || null;
@@ -4251,7 +4534,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     }
   }, [currentTicks.length > 0 ? currentTicks[0].epoch : null, isMonitoringDex, activeRobotId, strategyParams.dexTickCount, strategyParams.dexAnalysisMode, strategyParams.dexBarrier, strategyParams.dexPatternMinLen, strategyParams.dexPatternMaxLen, processHistoricalData]);
 
-  const placeTrade = useCallback(async (params: { type: string; barrier?: number }) => {
+  const placeTrade = useCallback(async (params: { type: string; barrier?: number }, tickOverride?: Tick) => {
     if (isSessionResettingRef.current) return null;
     const baseStake = parseFloat(executionSettings.stake);
     if (!Number.isFinite(baseStake) || baseStake <= 0) return null;
@@ -4346,8 +4629,8 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         stake: baseStake,
         status: 'open',
         timestamp: Date.now(),
-        entry_epoch: Date.now() / 1000,
-        entry_tick: currentTicks[0]?.quote || 0,
+        entry_epoch: tickOverride?.epoch ?? latestTickRef.current?.epoch ?? Date.now() / 1000,
+        entry_tick: tickOverride?.quote ?? latestTickRef.current?.quote ?? currentTicks[0]?.quote ?? 0,
         barrier: params.barrier,
         martingale_level: 0,
         is_virtual_trade: true
@@ -4563,8 +4846,8 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
           stake: actualStake,
           status: 'open',
           timestamp: Date.now(),
-          entry_epoch: Date.now() / 1000,
-          entry_tick: currentTicks[0]?.quote || 0,
+          entry_epoch: tickOverride?.epoch ?? latestTickRef.current?.epoch ?? Date.now() / 1000,
+          entry_tick: tickOverride?.quote ?? latestTickRef.current?.quote ?? currentTicks[0]?.quote ?? 0,
           barrier: params.barrier,
           martingale_level: activeMtgLevel,
           dynamic_payout: Number((actualStake * (1 + resolvedPayoutRatio)).toFixed(4)),
@@ -4589,6 +4872,10 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       return null;
     }
   }, [executionSettings.stake, executionSettings.martingale, executionSettings.isAutoMartingaleEnabled, currentMartingaleLevel, authState.accounts, authState.activeAccountIndex, authState.currency, selectedSymbol, currentTicks, isHuntingInReal, isVirtualShifted, getSessionToken, getContractYield, isContractPayoutFixed, upsertPayoutChecklistEntry, syncChecklistToBackend, applySyncedBalance]);
+
+  useEffect(() => {
+    placeTradeRef.current = placeTrade;
+  }, [placeTrade]);
 
   useEffect(() => {
     if (!isMonitoringDex) {
@@ -4619,16 +4906,18 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       return { type: 'even' };
     };
 
-    const nextTradeIsVirtual =
-      (settingsRef.current.isLossHookEnabled && !isHuntingInRealRef.current) ||
-      (!settingsRef.current.isLossHookEnabled &&
-        settingsRef.current.isVirtualShiftsEnabled &&
-        isVirtualShiftedRef.current);
-    const hunterKickstarted = isHunterEnabled && isHunterActiveRef.current && !nextTradeIsVirtual;
+    const useVirtualHook = settingsRef.current.isLossHookEnabled && !isHuntingInRealRef.current;
+    const useVirtualShift =
+      !settingsRef.current.isLossHookEnabled &&
+      settingsRef.current.isVirtualShiftsEnabled &&
+      isVirtualShiftedRef.current;
+    const nextTradeIsVirtual = useVirtualHook || useVirtualShift;
+    const hunterKickstarted =
+      isHunterEnabled && isHunterActiveRef.current && (!nextTradeIsVirtual || useVirtualHook);
     let tradeToExecute: { type: string; barrier?: number } | null = null;
 
     if (hunterKickstarted) {
-      tradeToExecute = lastHunterTradeRef.current || resolvePatternTrade(historicalAnalysis.discoveredPatterns[0]);
+      tradeToExecute = lastHunterTradeRef.current;
     } else {
       const primaryPattern = historicalAnalysis.discoveredPatterns[0];
       if (primaryPattern) {
@@ -4649,7 +4938,9 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     }
 
     if (tradeToExecute) {
-      lastHunterTradeRef.current = tradeToExecute;
+      if ((!nextTradeIsVirtual || useVirtualHook) && !isHunterActiveRef.current) {
+        lastHunterTradeRef.current = tradeToExecute;
+      }
       isLastTradeHunterRef.current = hunterKickstarted;
       lastDexEpochRef.current = tickKey;
       setIsAutoTrading(true);
@@ -5579,12 +5870,14 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     const tickKey = latestTick.id || latestTick.epoch;
     if (lastDigitMatchEpochRef.current === tickKey) return;
 
-    const nextTradeIsVirtual =
-      (settingsRef.current.isLossHookEnabled && !isHuntingInRealRef.current) ||
-      (!settingsRef.current.isLossHookEnabled &&
-        settingsRef.current.isVirtualShiftsEnabled &&
-        isVirtualShiftedRef.current);
-    const hunterKickstarted = isHunterEnabled && isHunterActiveRef.current && !nextTradeIsVirtual;
+    const useVirtualHook = settingsRef.current.isLossHookEnabled && !isHuntingInRealRef.current;
+    const useVirtualShift =
+      !settingsRef.current.isLossHookEnabled &&
+      settingsRef.current.isVirtualShiftsEnabled &&
+      isVirtualShiftedRef.current;
+    const nextTradeIsVirtual = useVirtualHook || useVirtualShift;
+    const hunterKickstarted =
+      isHunterEnabled && isHunterActiveRef.current && (!nextTradeIsVirtual || useVirtualHook);
     let targets: number[] = [];
 
     if (hunterKickstarted) {
@@ -5593,14 +5886,6 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         if (!Number.isNaN(exitDigit)) targets = [exitDigit];
       } else if (lastHunterMatchTargetsRef.current.length > 0) {
         targets = lastHunterMatchTargetsRef.current;
-      } else if (strategyParams.matchStrategy === 'input') {
-        targets = (strategyParams.matchDigitsToTrade || '')
-          .split(',')
-          .map((s) => parseInt(s.trim(), 10))
-          .filter((n) => !Number.isNaN(n) && n >= 0 && n <= 9);
-      } else {
-        const analyzeCount = Math.max(1, Math.min(5, parseInt(executionSettings.digitsToAnalyze || '1', 10) || 1));
-        targets = matchedDigits.slice(0, analyzeCount);
       }
     } else if (strategyParams.matchStrategy === 'scanner') {
       const samplesCount = Math.max(1, parseInt(executionSettings.tickSample || '30', 10) || 30);
@@ -5631,7 +5916,9 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
 
     if (targets.length === 0) return;
 
-    lastHunterMatchTargetsRef.current = targets;
+    if ((!nextTradeIsVirtual || useVirtualHook) && !isHunterActiveRef.current) {
+      lastHunterMatchTargetsRef.current = targets;
+    }
     isLastTradeHunterRef.current = hunterKickstarted;
     lastDigitMatchEpochRef.current = tickKey;
     setIsAutoTrading(true);
@@ -5694,18 +5981,20 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     }
     const rawSignalKey = rawSignalParams ? `${rawSignalParams.type}:${rawSignalParams.barrier ?? ''}` : null;
 
-    const nextTradeIsVirtual =
-      (settingsRef.current.isLossHookEnabled && !isHuntingInRealRef.current) ||
-      (!settingsRef.current.isLossHookEnabled &&
-        settingsRef.current.isVirtualShiftsEnabled &&
-        isVirtualShiftedRef.current);
-    const hunterKickstarted = isHunterEnabled && isHunterActiveRef.current && !nextTradeIsVirtual;
+    const useVirtualHook = settingsRef.current.isLossHookEnabled && !isHuntingInRealRef.current;
+    const useVirtualShift =
+      !settingsRef.current.isLossHookEnabled &&
+      settingsRef.current.isVirtualShiftsEnabled &&
+      isVirtualShiftedRef.current;
+    const nextTradeIsVirtual = useVirtualHook || useVirtualShift;
+    const hunterKickstarted =
+      isHunterEnabled && isHunterActiveRef.current && (!nextTradeIsVirtual || useVirtualHook);
     let tradeParams: { type: string; barrier?: number } | null = null;
 
     if (hunterKickstarted) {
       // Keep last signal key synced so winning or pausing Hunter waits for the next fresh signal
       lastAiTradeSignalKeyRef.current = rawSignalKey;
-      tradeParams = lastHunterTradeRef.current || rawSignalParams;
+      tradeParams = lastHunterTradeRef.current;
     } else if (!rawSignalKey) {
       lastAiTradeSignalKeyRef.current = null;
       return;
@@ -5718,7 +6007,9 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
 
     if (!tradeParams) return;
 
-    lastHunterTradeRef.current = tradeParams;
+    if ((!nextTradeIsVirtual || useVirtualHook) && !isHunterActiveRef.current) {
+      lastHunterTradeRef.current = tradeParams;
+    }
     isLastTradeHunterRef.current = hunterKickstarted;
     lastAiTradeEpochRef.current = tickKey;
     setIsAutoTrading(true);
@@ -6046,12 +6337,17 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       payoutChecklist,
       syncDerivSettlements,
       backtestPack,
+      savedBacktestPackMetas,
       backtestSyncProgress,
       backtestAppendLive,
       setBacktestAppendLive,
       syncBacktestPack,
       syncBacktestPackByCount,
       syncBacktestPackByDate,
+      syncMultipleBacktestPacks,
+      loadSavedBacktestPack,
+      deleteSavedBacktestPack,
+      clearAllSavedBacktestPacks,
       cancelBacktestSync,
       clearBacktestPack,
       applyBacktestPatternsToDex,

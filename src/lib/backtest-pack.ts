@@ -1,4 +1,4 @@
-import type { BacktestTickPack, DiscoveredPattern } from './deriv-types';
+import type { BacktestPackMeta, BacktestTickPack, DiscoveredPattern } from './deriv-types';
 import { getDigit } from './simulation-engine';
 
 export interface DerivVolatilityLimitInfo {
@@ -17,16 +17,28 @@ export interface DerivVolatilityLimitInfo {
 export function getDerivVolatilityLimits(symbol: string, displayName?: string): DerivVolatilityLimitInfo {
   const upper = String(symbol || 'R_10').toUpperCase();
   const isOneSecond = upper.startsWith('1HZ') || Boolean(displayName && /\(1s\)/i.test(displayName));
+  const isStep = upper.startsWith('STPRNG') || Boolean(displayName && /step index/i.test(displayName));
+  const isJump = upper.startsWith('JD') || Boolean(displayName && /\bjump\b/i.test(displayName));
+  const isBullBear = upper === 'RDBULL' || upper === 'RDBEAR' || Boolean(displayName && /\b(bull|bear) market\b/i.test(displayName));
   const intervalSeconds = isOneSecond ? 1 : 2;
   const ticksPerDay = isOneSecond ? 86400 : 43200;
   const maxTicksPerRequest = 5000;
   const batchesPerDay = Math.ceil(ticksPerDay / maxTicksPerRequest);
   const derivRetentionDays = 60;
   const recommendedMaxDays = isOneSecond ? 14 : 30;
+  const marketLabel = isOneSecond
+    ? '1-Second Volatility'
+    : isStep
+      ? 'Step Index'
+      : isJump
+        ? 'Jump Index'
+        : isBullBear
+          ? 'Daily Reset (Bull/Bear)'
+          : 'Standard 2-Second Volatility';
 
   return {
     symbol: upper,
-    marketLabel: isOneSecond ? '1-Second Volatility' : 'Standard 2-Second Volatility',
+    marketLabel,
     isOneSecond,
     intervalSeconds,
     ticksPerDay,
@@ -356,6 +368,28 @@ export function analyzeBacktestTickPack(params: {
 const DB_NAME = 'alchemist_backtest_packs';
 const STORE_NAME = 'packs';
 const ACTIVE_PACK_KEY = 'active_tick_pack';
+const PACK_INDEX_KEY = 'saved_pack_index';
+
+function symbolPackKey(symbol: string): string {
+  return `pack::${String(symbol || '').toUpperCase()}`;
+}
+
+export function extractBacktestPackMeta(pack: BacktestTickPack): BacktestPackMeta {
+  return {
+    symbol: pack.symbol,
+    marketName: pack.marketName,
+    daysRequested: pack.daysRequested,
+    intervalSeconds: pack.intervalSeconds,
+    ticksPerDay: pack.ticksPerDay,
+    tickCount: pack.tickCount,
+    startEpoch: pack.startEpoch,
+    endEpoch: pack.endEpoch,
+    syncedAt: pack.syncedAt,
+    mode: pack.mode,
+    requestedCount: pack.requestedCount,
+    requestedDate: pack.requestedDate,
+  };
+}
 
 function openPackDb(): Promise<IDBDatabase | null> {
   if (typeof window === 'undefined' || !('indexedDB' in window)) {
@@ -378,14 +412,69 @@ function openPackDb(): Promise<IDBDatabase | null> {
   });
 }
 
+function readIndexInTx(store: IDBObjectStore): Promise<BacktestPackMeta[]> {
+  return new Promise((resolve) => {
+    try {
+      const req = store.get(PACK_INDEX_KEY);
+      req.onsuccess = () => {
+        const val = req.result;
+        resolve(Array.isArray(val) ? val : []);
+      };
+      req.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
+export async function saveSymbolBacktestPackToStore(pack: BacktestTickPack): Promise<void> {
+  const db = await openPackDb();
+  if (!db) return;
+  const meta = extractBacktestPackMeta(pack);
+  const symUpper = pack.symbol.toUpperCase();
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      store.put(pack, symbolPackKey(symUpper));
+      const idxReq = store.get(PACK_INDEX_KEY);
+      idxReq.onsuccess = () => {
+        const prev = Array.isArray(idxReq.result) ? (idxReq.result as BacktestPackMeta[]) : [];
+        const next = [meta, ...prev.filter((m) => m.symbol.toUpperCase() !== symUpper)];
+        store.put(next, PACK_INDEX_KEY);
+      };
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
+}
+
 export async function saveBacktestPackToStore(pack: BacktestTickPack): Promise<void> {
   const db = await openPackDb();
   if (!db) return;
+  const meta = extractBacktestPackMeta(pack);
+  const symUpper = pack.symbol.toUpperCase();
   await new Promise<void>((resolve) => {
     try {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
       store.put(pack, ACTIVE_PACK_KEY);
+      store.put(pack, symbolPackKey(symUpper));
+      const idxReq = store.get(PACK_INDEX_KEY);
+      idxReq.onsuccess = () => {
+        const prev = Array.isArray(idxReq.result) ? (idxReq.result as BacktestPackMeta[]) : [];
+        const next = [meta, ...prev.filter((m) => m.symbol.toUpperCase() !== symUpper)];
+        store.put(next, PACK_INDEX_KEY);
+      };
       tx.oncomplete = () => {
         db.close();
         resolve();
@@ -425,6 +514,105 @@ export async function loadBacktestPackFromStore(): Promise<BacktestTickPack | nu
     } catch {
       db.close();
       resolve(null);
+    }
+  });
+}
+
+export async function loadSymbolBacktestPackFromStore(symbol: string): Promise<BacktestTickPack | null> {
+  const db = await openPackDb();
+  if (!db || !symbol) return null;
+  return new Promise<BacktestTickPack | null>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.get(symbolPackKey(symbol));
+      req.onsuccess = () => {
+        db.close();
+        const result = req.result as BacktestTickPack | undefined;
+        if (result && Array.isArray(result.quotes) && result.quotes.length > 0) {
+          resolve(result);
+        } else {
+          resolve(null);
+        }
+      };
+      req.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+    } catch {
+      db.close();
+      resolve(null);
+    }
+  });
+}
+
+export async function listSavedBacktestPackMetas(): Promise<BacktestPackMeta[]> {
+  const db = await openPackDb();
+  if (!db) return [];
+  return new Promise<BacktestPackMeta[]>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const store = tx.objectStore(STORE_NAME);
+      readIndexInTx(store).then((metas) => {
+        db.close();
+        resolve(metas);
+      });
+    } catch {
+      db.close();
+      resolve([]);
+    }
+  });
+}
+
+export async function deleteSymbolBacktestPackFromStore(symbol: string): Promise<void> {
+  const db = await openPackDb();
+  if (!db || !symbol) return;
+  const symUpper = symbol.toUpperCase();
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      store.delete(symbolPackKey(symUpper));
+      const idxReq = store.get(PACK_INDEX_KEY);
+      idxReq.onsuccess = () => {
+        const prev = Array.isArray(idxReq.result) ? (idxReq.result as BacktestPackMeta[]) : [];
+        const next = prev.filter((m) => m.symbol.toUpperCase() !== symUpper);
+        store.put(next, PACK_INDEX_KEY);
+      };
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
+}
+
+export async function clearAllSymbolBacktestPacksFromStore(): Promise<void> {
+  const db = await openPackDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      store.clear();
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
     }
   });
 }

@@ -72,6 +72,7 @@ import {
   FlaskConical,
   Gauge,
   History,
+  Layers,
   Loader2,
   Minus,
   Pause,
@@ -89,6 +90,7 @@ import {
   X,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { MultiMarketScannerDialog } from './multi-market-scanner-dialog';
 
 interface BacktestPackPanelProps {
   open: boolean;
@@ -131,6 +133,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
     setActiveRobotId,
     getContractYield,
     backtestPack,
+    savedBacktestPackMetas,
     backtestSyncProgress,
     backtestAppendLive,
     setBacktestAppendLive,
@@ -154,6 +157,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
   const [countInput, setCountInput] = useState<string>('1000');
   const [selectedDate, setSelectedDate] = useState<Date | undefined>(undefined);
   const [calendarOpen, setCalendarOpen] = useState(false);
+  const [multiScannerOpen, setMultiScannerOpen] = useState(false);
 
   const initialBalanceDefault = useMemo(() => {
     const bal = authState.balance ?? 0;
@@ -1056,6 +1060,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
   })();
 
   return (
+    <>
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-6xl w-[96vw] h-[92vh] p-0 overflow-hidden bg-card border-white/10 flex flex-col">
         {/* Top Header + Day Tick Pack Loader */}
@@ -1207,6 +1212,23 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                 </Button>
               )}
 
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setMultiScannerOpen(true)}
+                className="h-9 px-3 text-xs font-semibold border-primary/40 text-primary hover:bg-primary/10 hover:text-primary whitespace-nowrap shrink-0"
+                title="Download multiple markets and backtest your strategy across all saved markets"
+              >
+                <Layers className="w-3.5 h-3.5 mr-1.5" />
+                Multi-Market Scanner
+                {savedBacktestPackMetas.length > 0 && (
+                  <span className="ml-1.5 px-1.5 py-0.5 rounded bg-primary/15 text-[10px] font-code tabular-nums leading-none">
+                    {savedBacktestPackMetas.length}
+                  </span>
+                )}
+              </Button>
+
               <div
                 className={cn(
                   'flex items-center gap-2 h-9 px-3 rounded-md border transition-colors whitespace-nowrap shrink-0',
@@ -1304,6 +1326,19 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                 <span className="font-code text-primary">{selectedSymbol}</span> via WebSocket and
                 log every tick for live strategy replay.
               </p>
+              <div className="pt-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setMultiScannerOpen(true)}
+                  className="h-8 px-3.5 text-xs font-semibold border-primary/40 text-primary hover:bg-primary/10"
+                >
+                  <Layers className="w-3.5 h-3.5 mr-1.5" />
+                  Open Multi-Market Scanner
+                  {savedBacktestPackMetas.length > 0 ? ` (${savedBacktestPackMetas.length} saved)` : ''}
+                </Button>
+              </div>
             </div>
           </div>
         ) : (
@@ -4376,5 +4411,21 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
         )}
       </DialogContent>
     </Dialog>
+
+    <MultiMarketScannerDialog
+      open={multiScannerOpen}
+      onOpenChange={setMultiScannerOpen}
+      config={config}
+      loadMode={loadMode}
+      daysInput={daysInput}
+      countInput={countInput}
+      selectedDate={selectedDate}
+      onLoadModeChange={setLoadMode}
+      onDaysInputChange={setDaysInput}
+      onCountInputChange={setCountInput}
+      onSelectDate={setSelectedDate}
+      onOpenedPack={() => setWorkspaceTab('replay')}
+    />
+  </>
   );
 }

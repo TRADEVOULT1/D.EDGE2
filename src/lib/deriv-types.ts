@@ -7,6 +7,7 @@ export type MarketSymbol = {
   market_display_name: string;
   submarket_display_name: string;
   market?: string;
+  pip?: number;
 };
 
 export type Tick = {
@@ -251,6 +252,26 @@ export interface BacktestTickPack {
   liveAddedTicks?: number;
 }
 
+export interface BacktestPackMeta {
+  symbol: string;
+  marketName: string;
+  daysRequested: number;
+  intervalSeconds: number;
+  ticksPerDay: number;
+  tickCount: number;
+  startEpoch: number;
+  endEpoch: number;
+  syncedAt: number;
+  mode?: 'days' | 'count' | 'date';
+  requestedCount?: number;
+  requestedDate?: string;
+}
+
+export interface BacktestSyncOptions {
+  saveAsActive?: boolean;
+  silent?: boolean;
+}
+
 export interface BacktestSyncProgress {
   isSyncing: boolean;
   symbol: string;
@@ -356,12 +377,31 @@ export interface DerivContextType {
   payoutChecklist: Record<string, PayoutChecklistEntry>;
   syncDerivSettlements: () => void;
   backtestPack: BacktestTickPack | null;
+  savedBacktestPackMetas: BacktestPackMeta[];
   backtestSyncProgress: BacktestSyncProgress;
   backtestAppendLive: boolean;
   setBacktestAppendLive: (enabled: boolean) => void;
-  syncBacktestPack: (days: number, symbolOverride?: string) => Promise<BacktestTickPack | null>;
-  syncBacktestPackByCount: (count: number, symbolOverride?: string) => Promise<BacktestTickPack | null>;
-  syncBacktestPackByDate: (dateIso: string, symbolOverride?: string) => Promise<BacktestTickPack | null>;
+  syncBacktestPack: (days: number, symbolOverride?: string, options?: BacktestSyncOptions) => Promise<BacktestTickPack | null>;
+  syncBacktestPackByCount: (count: number, symbolOverride?: string, options?: BacktestSyncOptions) => Promise<BacktestTickPack | null>;
+  syncBacktestPackByDate: (dateIso: string, symbolOverride?: string, options?: BacktestSyncOptions) => Promise<BacktestTickPack | null>;
+  syncMultipleBacktestPacks: (params: {
+    symbols: string[];
+    mode: 'days' | 'count' | 'date';
+    days?: number;
+    count?: number;
+    dateIso?: string;
+    onMarketProgress?: (info: {
+      index: number;
+      total: number;
+      symbol: string;
+      status: 'downloading' | 'done' | 'error';
+      tickCount?: number;
+      error?: string;
+    }) => void;
+  }) => Promise<BacktestTickPack[]>;
+  loadSavedBacktestPack: (symbol: string) => Promise<BacktestTickPack | null>;
+  deleteSavedBacktestPack: (symbol: string) => Promise<void>;
+  clearAllSavedBacktestPacks: () => Promise<void>;
   cancelBacktestSync: () => void;
   clearBacktestPack: () => Promise<void>;
   applyBacktestPatternsToDex: (patterns: DiscoveredPattern[], totalSamples: number) => void;
