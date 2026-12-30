@@ -146,6 +146,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
   const lastDexEpochRef = useRef<string | number | null>(null);
   const lastMagicBoxEpochRef = useRef<string | number | null>(null);
   const lastOverUnderMagicEpochRef = useRef<string | number | null>(null);
+  const magicSignalLatchedRef = useRef<Record<string, boolean>>({});
   const magicMultiTicksRef = useRef<Record<string, Tick[]>>({});
   const magicMultiWsRef = useRef<WebSocket | null>(null);
   const [magicMultiPulse, setMagicMultiPulse] = useState(0);
@@ -1026,6 +1027,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       lastAiTradeSignalKeyRef.current = null;
       lastMagicBoxEpochRef.current = null;
       lastOverUnderMagicEpochRef.current = null;
+      magicSignalLatchedRef.current = {};
       proposalSentAtRef.current = {};
     }
   }, [isConnected]);
@@ -1091,6 +1093,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     lastAiTradeSignalKeyRef.current = null;
     lastMagicBoxEpochRef.current = null;
     lastOverUnderMagicEpochRef.current = null;
+    magicSignalLatchedRef.current = {};
     addUpStepRef.current = 0;
     addUpStakeRef.current = 0;
     setAddUpStep(0);
@@ -5945,6 +5948,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       lastAiTradeSignalKeyRef.current = null;
       lastMagicBoxEpochRef.current = null;
       lastOverUnderMagicEpochRef.current = null;
+      magicSignalLatchedRef.current = {};
     }
   }, [isMonitoring]);
 
@@ -6345,7 +6349,20 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
           entryDigitsRaw: executionSettings.entryDigits,
         });
 
-        if (sig && (!bestSignal || sig.diffPct > bestSignal.diffPct)) {
+        if (!sig) {
+          // Sequence is broken — clear latch so the next fresh signal can trigger ONE trade
+          if (magicSignalLatchedRef.current[sym]) {
+            delete magicSignalLatchedRef.current[sym];
+          }
+          continue;
+        }
+
+        // One trade per signal: ignore repeated ticks while the same sequence remains active
+        if (magicSignalLatchedRef.current[sym]) {
+          continue;
+        }
+
+        if (!bestSignal || sig.diffPct > bestSignal.diffPct) {
           bestSignal = {
             diffPct: sig.diffPct,
             type: sig.type,
@@ -6364,13 +6381,16 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
 
     if (!chosenTrade) return;
 
+    const chosenSym = chosenTrade.symbol || selectedSymbol;
     if ((!nextTradeIsVirtual || useVirtualHook) && !isHunterActiveRef.current) {
       lastHunterTradeRef.current = {
         type: chosenTrade.type,
         barrier: chosenTrade.barrier,
-        symbol: chosenTrade.symbol || selectedSymbol,
+        symbol: chosenSym,
       };
     }
+    // Latch this market's active signal sequence so we don't re-enter until it breaks
+    magicSignalLatchedRef.current[chosenSym] = true;
     isLastTradeHunterRef.current = hunterKickstarted;
     lastOverUnderMagicEpochRef.current = chosenTrade.tickKey;
     setIsAutoTrading(true);
@@ -6503,6 +6523,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         setRatioRecoveryState(DEFAULT_RATIO_RECOVERY_STATE);
         lastAiTradeSignalKeyRef.current = null;
         lastOverUnderMagicEpochRef.current = null;
+        magicSignalLatchedRef.current = {};
         const isTradingRunning = isMonitoringRef.current || isMonitoringDexRef.current;
         const resetTimer = isTradingRunning
           ? { accumulatedMs: 0, startedAt: Date.now() }
@@ -6531,6 +6552,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         setDexHunterCount(0);
         lastAiTradeSignalKeyRef.current = null;
         lastOverUnderMagicEpochRef.current = null;
+        magicSignalLatchedRef.current = {};
         if (val) {
           consecutiveVirtualLossesRef.current = 0;
           setConsecutiveVirtualLosses(0);
@@ -6564,6 +6586,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         setDexHunterCount(0);
         lastAiTradeSignalKeyRef.current = null;
         lastOverUnderMagicEpochRef.current = null;
+        magicSignalLatchedRef.current = {};
         addUpStepRef.current = 0;
         addUpStakeRef.current = 0;
         setAddUpStep(0);
