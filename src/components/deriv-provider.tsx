@@ -6,6 +6,7 @@ import type { MarketSymbol, Tick, AuthState, TradeHistoryItem, StrategyType, Str
 import { getDigit, getMarketPrecision, registerMarketPrecisions, settleSimulatedTrade, calculateSimulationProfit, TARGET_NET_YIELDS, calcPayoutRatioFromSettlement, formatContractLabel } from '@/lib/simulation-engine';
 import { DEFAULT_RATIO_RECOVERY_STATE, type RatioRecoveryState, calcAutoMartingaleLoss, calcMaxConsecutiveLosses, calcMaxStake, getAutoMartingaleNextStake, getContractYieldKey, getRatioRecoveryNextStake, stepRatioRecoveryState } from '@/lib/ratio-recovery';
 import { analyzeMagicBox } from '@/lib/magic-box-engine';
+import { evaluateOverUnderMagicSignal } from '@/lib/over-under-magic-engine';
 import { clearAllSymbolBacktestPacksFromStore, clearBacktestPackFromStore, deleteSymbolBacktestPackFromStore, getDerivVolatilityLimits, listSavedBacktestPackMetas, loadBacktestPackFromStore, loadSymbolBacktestPackFromStore, saveBacktestPackToStore, saveSymbolBacktestPackToStore, scanPatternsFromPrices } from '@/lib/backtest-pack';
 import { FALLBACK_DERIV_MARKETS, filterOptionsSyntheticMarkets } from '@/lib/deriv-markets';
 import { executeDerivTrade, fetchDerivAccounts, requestDerivWsOtp } from '@/lib/deriv-client';
@@ -98,6 +99,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
   const [consecutiveRealLosses, setConsecutiveRealLosses] = useState(0);
   const [isVirtualShifted, setIsVirtualShifted] = useState(false);
   const [dexHunterCount, setDexHunterCount] = useState(0);
+  const [addUpStep, setAddUpStep] = useState(0);
 
   // Network Strength & Auto-Recovery State
   const [isReconnecting, setIsReconnecting] = useState(false);
@@ -131,9 +133,11 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
   const consecutiveRealLossesRef = useRef(0);
   const isVirtualShiftedRef = useRef(false);
   const dexHunterCountRef = useRef(0);
+  const addUpStepRef = useRef(0);
+  const addUpStakeRef = useRef(0);
   const isHunterActiveRef = useRef(false);
   const isLastTradeHunterRef = useRef(false);
-  const lastHunterTradeRef = useRef<{ type: string; barrier?: number } | null>(null);
+  const lastHunterTradeRef = useRef<{ type: string; barrier?: number; symbol?: string } | null>(null);
   const lastHunterMatchTargetsRef = useRef<number[]>([]);
   const balanceRef = useRef(authState.balance || 0);
   const lastDigitMatchEpochRef = useRef<string | number | null>(null);
@@ -141,8 +145,12 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
   const lastAiTradeSignalKeyRef = useRef<string | null>(null);
   const lastDexEpochRef = useRef<string | number | null>(null);
   const lastMagicBoxEpochRef = useRef<string | number | null>(null);
+  const lastOverUnderMagicEpochRef = useRef<string | number | null>(null);
+  const magicMultiTicksRef = useRef<Record<string, Tick[]>>({});
+  const magicMultiWsRef = useRef<WebSocket | null>(null);
+  const [magicMultiPulse, setMagicMultiPulse] = useState(0);
   const latestTickRef = useRef<(Tick & { symbol?: string }) | null>(null);
-  const placeTradeRef = useRef<((params: { type: string; barrier?: number }, tickOverride?: Tick) => Promise<TradeHistoryItem | null>) | null>(null);
+  const placeTradeRef = useRef<((params: { type: string; barrier?: number; symbol?: string }, tickOverride?: Tick) => Promise<TradeHistoryItem | null>) | null>(null);
   const isUnloadingRef = useRef(false);
   const activeTradeControllersRef = useRef<Set<AbortController>>(new Set());
 
@@ -918,8 +926,8 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     }
   }, [upsertPayoutChecklistEntry, applySyncedBalance]);
 
-  const getContractYield = useCallback((type: string, barrier?: number | string): number => {
-    const sym = selectedSymbolRef.current || 'R_10';
+  const resolveContractYieldForSymbol = useCallback((symbol: string | undefined, type: string, barrier?: number | string): number => {
+    const sym = symbol || selectedSymbolRef.current || 'R_10';
     const key = getContractYieldKey(type, barrier);
 
     const checklistEntry = payoutChecklistRef.current[`${sym}_${key}`];
@@ -948,6 +956,10 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     }
     return 0.90;
   }, []);
+
+  const getContractYield = useCallback((type: string, barrier?: number | string): number => {
+    return resolveContractYieldForSymbol(selectedSymbolRef.current, type, barrier);
+  }, [resolveContractYieldForSymbol]);
 
   const isContractPayoutFixed = useCallback((symbol: string, contractType: string, barrier?: number | string): boolean => {
     const clean = String(contractType || '').toUpperCase().replace(/^DIGIT/, '');
@@ -1013,6 +1025,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       lastAiTradeEpochRef.current = null;
       lastAiTradeSignalKeyRef.current = null;
       lastMagicBoxEpochRef.current = null;
+      lastOverUnderMagicEpochRef.current = null;
       proposalSentAtRef.current = {};
     }
   }, [isConnected]);
@@ -1077,6 +1090,10 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     lastAiTradeEpochRef.current = null;
     lastAiTradeSignalKeyRef.current = null;
     lastMagicBoxEpochRef.current = null;
+    lastOverUnderMagicEpochRef.current = null;
+    addUpStepRef.current = 0;
+    addUpStakeRef.current = 0;
+    setAddUpStep(0);
 
     const shouldResumeMonitoring = resumeTrading && prev.isEnabled && prev.resumeMonitoring && authStateRef.current.isLoggedIn;
     const shouldResumeDex = resumeTrading && prev.isEnabled && prev.resumeMonitoringDex && authStateRef.current.isLoggedIn;
@@ -1180,9 +1197,10 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     let hasUnsyncedRealTrade = false;
 
     const results = pendingTrades.map(trade => {
+      const tradeSym = trade.symbol || activeSym;
       if (trade.is_virtual_trade) {
-        const syncedRatio = getContractYield(trade.type, trade.barrier);
-        const result = settleSimulatedTrade(trade, tick.quote, newBalance, activeSym, syncedRatio, false);
+        const syncedRatio = resolveContractYieldForSymbol(tradeSym, trade.type, trade.barrier);
+        const result = settleSimulatedTrade(trade, tick.quote, newBalance, tradeSym, syncedRatio, false);
         if (result.won) anyWon = true;
         return {
           id: trade.id,
@@ -1240,8 +1258,8 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       if (!contractFixed) {
         hasUnsyncedRealTrade = true;
       }
-      const syncedRatio = getContractYield(trade.type, trade.barrier);
-      const result = settleSimulatedTrade(trade, tick.quote, newBalance, activeSym, syncedRatio, false);
+      const syncedRatio = resolveContractYieldForSymbol(tradeSym, trade.type, trade.barrier);
+      const result = settleSimulatedTrade(trade, tick.quote, newBalance, tradeSym, syncedRatio, false);
       if (result.won) anyWon = true;
       totalBatchProfit += result.profit;
       totalBatchStake += trade.stake;
@@ -1346,6 +1364,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         lastHunterTradeRef.current = {
           type: firstTrade.type,
           barrier: firstTrade.barrier,
+          symbol: firstTrade.symbol,
         };
         if (firstTrade.type === 'match') {
           const matchTargets = batch
@@ -1492,6 +1511,32 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
+    // Add Up Protocol (Compounding) — compounds base stake + profit on consecutive real wins up to addUpSteps
+    if (hasRealTrade && settingsRef.current.isAddUpEnabled && !settingsRef.current.isRatioRecoveryEnabled) {
+      const wasBaseLevel = pendingTrades.every((t) => (t.martingale_level || 0) === 0);
+      const maxSteps = Math.max(1, parseInt(settingsRef.current.addUpSteps || '4', 10) || 4);
+      if (anyWon && wasBaseLevel && totalBatchProfit > 0) {
+        const nextStep = addUpStepRef.current + 1;
+        if (nextStep >= maxSteps) {
+          addUpStepRef.current = 0;
+          addUpStakeRef.current = 0;
+          setAddUpStep(0);
+        } else {
+          addUpStepRef.current = nextStep;
+          addUpStakeRef.current = Math.round(((totalBatchStake + totalBatchProfit) + Number.EPSILON) * 100) / 100;
+          setAddUpStep(nextStep);
+        }
+      } else if (!anyWon || !wasBaseLevel) {
+        addUpStepRef.current = 0;
+        addUpStakeRef.current = 0;
+        setAddUpStep(0);
+      }
+    } else if (hasRealTrade && !settingsRef.current.isAddUpEnabled && (addUpStepRef.current !== 0 || addUpStakeRef.current !== 0)) {
+      addUpStepRef.current = 0;
+      addUpStakeRef.current = 0;
+      setAddUpStep(0);
+    }
+
     if (hasRealTrade) {
       const sessionNet = sessionProfitBefore + totalBatchProfit;
 
@@ -1532,6 +1577,9 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         lastHunterMatchTargetsRef.current = [];
         dexHunterCountRef.current = 0;
         setDexHunterCount(0);
+        addUpStepRef.current = 0;
+        addUpStakeRef.current = 0;
+        setAddUpStep(0);
         currentMartingaleLevelRef.current = 0;
         setCurrentMartingaleLevel(0);
         consecutiveRealLossesRef.current = 0;
@@ -1633,6 +1681,9 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
           isLastTradeHunterRef.current = false;
           dexHunterCountRef.current = 0;
           setDexHunterCount(0);
+          addUpStepRef.current = 0;
+          addUpStakeRef.current = 0;
+          setAddUpStep(0);
           pendingTradesRef.current = [];
           setIsAutoTrading(false);
           applySyncedBalance(newBalance);
@@ -1901,7 +1952,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       const stillMonitoring =
         activeRobot === 'calculation_dex'
           ? isMonitoringDexRef.current
-          : activeRobot === 'digit_match' || activeRobot === 'ai_trade'
+          : activeRobot === 'digit_match' || activeRobot === 'ai_trade' || activeRobot === 'over_under_magic'
             ? isMonitoringRef.current
             : false;
       const nextUseVirtualHook =
@@ -1939,6 +1990,8 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
             lastDigitMatchEpochRef.current = tickKey;
           } else if (activeRobot === 'ai_trade') {
             lastAiTradeEpochRef.current = tickKey;
+          } else if (activeRobot === 'over_under_magic') {
+            lastOverUnderMagicEpochRef.current = tickKey;
           }
           isLastTradeHunterRef.current = true;
           const placeFn = placeTradeRef.current;
@@ -2471,7 +2524,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
               if (prev.length > 0 && prev[0].epoch === newTick.epoch) return prev;
               return [newTick, ...prev].slice(0, 10000);
             });
-            if (!isDuplicateEpoch && pendingTradesRef.current.length > 0) {
+            if (!isDuplicateEpoch && pendingTradesRef.current.some((t) => !t.symbol || t.symbol === tickSymbol)) {
               // When Hunter is enabled, always settle immediately on the printed live tick
               // (never wait for Deriv's settlement confirmation or the 1150ms timer).
               // Deriv's authoritative payout/profit reconciles later in the background.
@@ -4534,8 +4587,9 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     }
   }, [currentTicks.length > 0 ? currentTicks[0].epoch : null, isMonitoringDex, activeRobotId, strategyParams.dexTickCount, strategyParams.dexAnalysisMode, strategyParams.dexBarrier, strategyParams.dexPatternMinLen, strategyParams.dexPatternMaxLen, processHistoricalData]);
 
-  const placeTrade = useCallback(async (params: { type: string; barrier?: number }, tickOverride?: Tick) => {
+  const placeTrade = useCallback(async (params: { type: string; barrier?: number; symbol?: string }, tickOverride?: Tick) => {
     if (isSessionResettingRef.current) return null;
+    const targetSymbol = params.symbol || selectedSymbol;
     const baseStake = parseFloat(executionSettings.stake);
     if (!Number.isFinite(baseStake) || baseStake <= 0) return null;
     let stake = baseStake;
@@ -4548,7 +4602,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       isVirtualShiftedRef.current;
     const useVirtual = useVirtualHook || useVirtualShift;
 
-    const payoutRatio = getContractYield(params.type, params.barrier);
+    const payoutRatio = resolveContractYieldForSymbol(targetSymbol, params.type, params.barrier);
     const activeMtgLevel = currentMartingaleLevelRef.current;
 
     if (!useVirtual && settingsRef.current.isRatioRecoveryEnabled) {
@@ -4559,6 +4613,8 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       } else {
         stake = baseStake * Math.pow(parseFloat(executionSettings.martingale), activeMtgLevel);
       }
+    } else if (!useVirtual && settingsRef.current.isAddUpEnabled && addUpStepRef.current > 0 && addUpStakeRef.current > 0) {
+      stake = addUpStakeRef.current;
     }
 
     // Maximum Stake limit enforcement before placing a real/demo trade
@@ -4594,6 +4650,9 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       setConsecutiveVirtualLosses(0);
       currentMartingaleLevelRef.current = 0;
       setCurrentMartingaleLevel(0);
+      addUpStepRef.current = 0;
+      addUpStakeRef.current = 0;
+      setAddUpStep(0);
 
       if (settingsRef.current.maxMartingaleAction === 'stop') {
         activeTradeControllersRef.current.forEach((ctrl) => ctrl.abort());
@@ -4623,14 +4682,14 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     if (useVirtual) {
       const virtualItem: TradeHistoryItem = {
         id: `virtual-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
-        symbol: selectedSymbol,
+        symbol: targetSymbol,
         type: params.type,
         contract_type: `DIGIT${params.type.toUpperCase()}`,
         stake: baseStake,
         status: 'open',
         timestamp: Date.now(),
-        entry_epoch: tickOverride?.epoch ?? latestTickRef.current?.epoch ?? Date.now() / 1000,
-        entry_tick: tickOverride?.quote ?? latestTickRef.current?.quote ?? currentTicks[0]?.quote ?? 0,
+        entry_epoch: tickOverride?.epoch ?? (magicMultiTicksRef.current[targetSymbol]?.[0]?.epoch ?? latestTickRef.current?.epoch ?? Date.now() / 1000),
+        entry_tick: tickOverride?.quote ?? (magicMultiTicksRef.current[targetSymbol]?.[0]?.quote ?? latestTickRef.current?.quote ?? currentTicks[0]?.quote ?? 0),
         barrier: params.barrier,
         martingale_level: 0,
         is_virtual_trade: true
@@ -4660,7 +4719,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
             account_id: account.account_id,
             is_virtual: account.is_virtual,
             contract_type: contractTypeUpper,
-            symbol: selectedSymbol,
+            symbol: targetSymbol,
             stake: tradeStakeFixed,
             barrier: params.barrier,
             currency: tradeCurrency,
@@ -4688,7 +4747,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
             : null;
         if (derivedRatio !== null) {
           syncChecklistToBackend({
-            symbol: selectedSymbol,
+            symbol: targetSymbol,
             contractType: contractTypeUpper,
             barrier: params.barrier,
             stake: buyPriceNum,
@@ -4783,12 +4842,12 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         const resolvedPayoutRatio =
           Number.isFinite(backendRatio) && backendRatio > 0.01 ? backendRatio : payoutRatio;
 
-        if (!isContractPayoutFixed(selectedSymbol, contractType, params.barrier) && Number.isFinite(backendRatio) && backendRatio > 0.01) {
+        if (!isContractPayoutFixed(targetSymbol, contractType, params.barrier) && Number.isFinite(backendRatio) && backendRatio > 0.01) {
           const txPayout = Number(result.data.payout);
           const expectedNet = Math.round(actualStake * backendRatio * 100) / 100;
           const totalPayout = Number.isFinite(txPayout) && txPayout > actualStake ? txPayout : actualStake + expectedNet;
           upsertPayoutChecklistEntry({
-            symbol: selectedSymbol,
+            symbol: targetSymbol,
             contractType,
             barrier: params.barrier,
             stake: actualStake,
@@ -4801,13 +4860,13 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
           });
         }
 
-        const payoutFixedNow = isContractPayoutFixed(selectedSymbol, contractType, params.barrier);
+        const payoutFixedNow = isContractPayoutFixed(targetSymbol, contractType, params.barrier);
 
         if (cid !== undefined && cid !== null) {
           const cidStr = String(cid);
           pendingContractMetaRef.current[cidStr] = {
             tradeId,
-            symbol: selectedSymbol,
+            symbol: targetSymbol,
             type: params.type,
             contractType,
             barrier: params.barrier,
@@ -4840,14 +4899,14 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
 
         const newItem: TradeHistoryItem = {
           id: tradeId,
-          symbol: selectedSymbol,
+          symbol: targetSymbol,
           type: params.type,
           contract_type: contractType,
           stake: actualStake,
           status: 'open',
           timestamp: Date.now(),
-          entry_epoch: tickOverride?.epoch ?? latestTickRef.current?.epoch ?? Date.now() / 1000,
-          entry_tick: tickOverride?.quote ?? latestTickRef.current?.quote ?? currentTicks[0]?.quote ?? 0,
+          entry_epoch: tickOverride?.epoch ?? (magicMultiTicksRef.current[targetSymbol]?.[0]?.epoch ?? latestTickRef.current?.epoch ?? Date.now() / 1000),
+          entry_tick: tickOverride?.quote ?? (magicMultiTicksRef.current[targetSymbol]?.[0]?.quote ?? latestTickRef.current?.quote ?? currentTicks[0]?.quote ?? 0),
           barrier: params.barrier,
           martingale_level: activeMtgLevel,
           dynamic_payout: Number((actualStake * (1 + resolvedPayoutRatio)).toFixed(4)),
@@ -5859,6 +5918,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       lastAiTradeEpochRef.current = null;
       lastAiTradeSignalKeyRef.current = null;
       lastMagicBoxEpochRef.current = null;
+      lastOverUnderMagicEpochRef.current = null;
     }
   }, [isMonitoring]);
 
@@ -6066,6 +6126,266 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     });
   }, [magicSignal, isConnected, isMonitoring, activeRobotId, isAutoTrading, currentTicks, strategyParams.overBarrier, strategyParams.underBarrier, placeTrade]);
 
+  // Multi-market background tick stream for Over Under Magic ("Trade All Market Protocol")
+  const magicMultiMarketsKey = (strategyParams.magicSelectedMarkets || []).join(',');
+  useEffect(() => {
+    const shouldStream =
+      isConnected &&
+      isMonitoring &&
+      activeRobotId === 'over_under_magic' &&
+      Boolean(strategyParams.magicMultiMarketEnabled);
+
+    if (!shouldStream) {
+      if (magicMultiWsRef.current) {
+        try { magicMultiWsRef.current.close(); } catch {}
+        magicMultiWsRef.current = null;
+      }
+      return;
+    }
+
+    const extraSymbols = (strategyParams.magicSelectedMarkets || []).filter(
+      (sym) => sym && sym !== selectedSymbol
+    );
+    if (extraSymbols.length === 0) {
+      if (magicMultiWsRef.current) {
+        try { magicMultiWsRef.current.close(); } catch {}
+        magicMultiWsRef.current = null;
+      }
+      return;
+    }
+
+    let cancelled = false;
+    let sock: WebSocket | null = null;
+    try {
+      sock = new WebSocket('wss://ws.derivws.com/websockets/v3?app_id=74546');
+      magicMultiWsRef.current = sock;
+
+      sock.onopen = () => {
+        if (cancelled || !sock) return;
+        extraSymbols.forEach((sym) => {
+          try {
+            sock?.send(JSON.stringify({ ticks_history: sym, end: 'latest', count: 200, style: 'ticks' }));
+            sock?.send(JSON.stringify({ ticks: sym, subscribe: 1 }));
+          } catch {}
+        });
+      };
+
+      sock.onmessage = (evt) => {
+        if (cancelled) return;
+        try {
+          const data = JSON.parse(evt.data);
+          if (data?.msg_type === 'history' && data.echo_req?.ticks_history) {
+            const sym = String(data.echo_req.ticks_history);
+            const prices: number[] = data.history?.prices || [];
+            const times: number[] = data.history?.times || [];
+            if (prices.length > 0) {
+              magicMultiTicksRef.current[sym] = prices
+                .map((p, idx) => ({ quote: p, epoch: times[idx] || 0, id: `mm-h-${sym}-${times[idx] || idx}` }))
+                .reverse()
+                .slice(0, 10000);
+              setMagicMultiPulse((n) => n + 1);
+            }
+          } else if (data?.msg_type === 'tick' && data.tick?.symbol) {
+            const sym = String(data.tick.symbol);
+            const newTick: Tick = {
+              quote: Number(data.tick.quote),
+              epoch: Number(data.tick.epoch),
+              id: `mm-${sym}-${data.tick.epoch}`,
+            };
+            const existing = magicMultiTicksRef.current[sym] || [];
+            if (existing.length > 0 && existing[0].epoch === newTick.epoch) return;
+            magicMultiTicksRef.current[sym] = [newTick, ...existing].slice(0, 10000);
+
+            if (pendingTradesRef.current.some((t) => t.symbol === sym)) {
+              const canSettleImmediately =
+                isHunterEnabledRef.current ||
+                pendingTradesRef.current.every(
+                  (t) =>
+                    t.is_virtual_trade ||
+                    isContractPayoutFixed(t.symbol || sym, t.contract_type, t.barrier) ||
+                    (t.contract_id !== undefined && Boolean(derivSettlementCacheRef.current[String(t.contract_id)]))
+                );
+              if (canSettleImmediately) {
+                handleSelfSettlementRef.current(newTick);
+              } else {
+                pendingSettlementTickRef.current = newTick;
+                if (!pendingSettlementTimerRef.current) {
+                  pendingSettlementTimerRef.current = setTimeout(() => {
+                    pendingSettlementTimerRef.current = null;
+                    if (pendingTradesRef.current.length > 0) {
+                      handleSelfSettlementRef.current(pendingSettlementTickRef.current || newTick);
+                    }
+                  }, 1150);
+                }
+              }
+            }
+            setMagicMultiPulse((n) => n + 1);
+          }
+        } catch {}
+      };
+
+      sock.onerror = () => {
+        try { sock?.close(); } catch {}
+      };
+    } catch {}
+
+    return () => {
+      cancelled = true;
+      if (sock) {
+        try { sock.close(); } catch {}
+      }
+      if (magicMultiWsRef.current === sock) {
+        magicMultiWsRef.current = null;
+      }
+    };
+  }, [
+    isConnected,
+    isMonitoring,
+    activeRobotId,
+    strategyParams.magicMultiMarketEnabled,
+    magicMultiMarketsKey,
+    selectedSymbol,
+    isContractPayoutFixed,
+  ]);
+
+  // Live execution engine for Over Under Magic (honors all Magic Wizard Console parameters)
+  useEffect(() => {
+    if (!isConnected || !isMonitoring || activeRobotId !== 'over_under_magic' || isAutoTrading || pendingTradesRef.current.length > 0) return;
+
+    const useVirtualHook = settingsRef.current.isLossHookEnabled && !isHuntingInRealRef.current;
+    const useVirtualShift =
+      !settingsRef.current.isLossHookEnabled &&
+      settingsRef.current.isVirtualShiftsEnabled &&
+      isVirtualShiftedRef.current;
+    const nextTradeIsVirtual = useVirtualHook || useVirtualShift;
+    const hunterKickstarted =
+      isHunterEnabled && isHunterActiveRef.current && (!nextTradeIsVirtual || useVirtualHook);
+
+    let chosenTrade: { type: string; barrier?: number; symbol?: string; tickKey: string | number; tickOverride?: Tick } | null = null;
+
+    if (hunterKickstarted && lastHunterTradeRef.current) {
+      const targetSym = lastHunterTradeRef.current.symbol || selectedSymbol;
+      const targetTicks =
+        targetSym === selectedSymbol
+          ? currentTicks
+          : (magicMultiTicksRef.current[targetSym] || currentTicks);
+      if (targetTicks.length === 0) return;
+      const latestTick = targetTicks[0];
+      const tickKey = `${targetSym}-${latestTick.id || latestTick.epoch}`;
+      if (lastOverUnderMagicEpochRef.current === tickKey) return;
+      chosenTrade = {
+        type: lastHunterTradeRef.current.type,
+        barrier: lastHunterTradeRef.current.barrier,
+        symbol: targetSym,
+        tickKey,
+        tickOverride: latestTick,
+      };
+    } else {
+      const isRecovery = !nextTradeIsVirtual && currentMartingaleLevelRef.current > 0;
+      const candidateSymbols =
+        strategyParams.magicMultiMarketEnabled && (strategyParams.magicSelectedMarkets || []).length > 0
+          ? Array.from(new Set(strategyParams.magicSelectedMarkets))
+          : [selectedSymbol];
+
+      let bestSignal: {
+        diffPct: number;
+        type: 'over' | 'under';
+        barrier: number;
+        symbol: string;
+        tickKey: string | number;
+        tickOverride: Tick;
+      } | null = null;
+
+      for (const sym of candidateSymbols) {
+        const ticks = sym === selectedSymbol ? currentTicks : (magicMultiTicksRef.current[sym] || []);
+        if (ticks.length === 0) continue;
+        const latestTick = ticks[0];
+        const tickKey = `${sym}-${latestTick.id || latestTick.epoch}`;
+        if (lastOverUnderMagicEpochRef.current === tickKey) continue;
+
+        const sig = evaluateOverUnderMagicSignal({
+          ticks,
+          symbol: sym,
+          overBarrierRaw: strategyParams.overBarrier,
+          underBarrierRaw: strategyParams.underBarrier,
+          isRecoveryBarrierEnabled: executionSettings.isRecoveryBarrierEnabled,
+          overRecoveryBarrierRaw: executionSettings.overRecoveryBarrier,
+          underRecoveryBarrierRaw: executionSettings.underRecoveryBarrier,
+          isRecovery,
+          tradeOver: executionSettings.tradeOver,
+          tradeUnder: executionSettings.tradeUnder,
+          dominanceDiffThresholdRaw: strategyParams.magicDominanceDiffThreshold,
+          consecutiveCountRaw: executionSettings.consecutiveCount,
+          entryDigitsRaw: executionSettings.entryDigits,
+        });
+
+        if (sig && (!bestSignal || sig.diffPct > bestSignal.diffPct)) {
+          bestSignal = {
+            diffPct: sig.diffPct,
+            type: sig.type,
+            barrier: sig.barrier,
+            symbol: sym,
+            tickKey,
+            tickOverride: latestTick,
+          };
+        }
+      }
+
+      if (bestSignal) {
+        chosenTrade = bestSignal;
+      }
+    }
+
+    if (!chosenTrade) return;
+
+    if ((!nextTradeIsVirtual || useVirtualHook) && !isHunterActiveRef.current) {
+      lastHunterTradeRef.current = {
+        type: chosenTrade.type,
+        barrier: chosenTrade.barrier,
+        symbol: chosenTrade.symbol || selectedSymbol,
+      };
+    }
+    isLastTradeHunterRef.current = hunterKickstarted;
+    lastOverUnderMagicEpochRef.current = chosenTrade.tickKey;
+    setIsAutoTrading(true);
+
+    placeTrade(
+      { type: chosenTrade.type, barrier: chosenTrade.barrier, symbol: chosenTrade.symbol },
+      chosenTrade.tickOverride
+    )
+      .then((trade) => {
+        if (trade) pendingTradesRef.current = [trade];
+        else setIsAutoTrading(false);
+      })
+      .catch((err) => {
+        console.error('Over Under Magic auto-trade error:', err);
+        setIsAutoTrading(false);
+      });
+  }, [
+    isConnected,
+    isMonitoring,
+    activeRobotId,
+    isAutoTrading,
+    isHunterEnabled,
+    isHunterActive,
+    currentTicks,
+    magicMultiPulse,
+    selectedSymbol,
+    strategyParams.overBarrier,
+    strategyParams.underBarrier,
+    strategyParams.magicDominanceDiffThreshold,
+    strategyParams.magicMultiMarketEnabled,
+    magicMultiMarketsKey,
+    executionSettings.isRecoveryBarrierEnabled,
+    executionSettings.overRecoveryBarrier,
+    executionSettings.underRecoveryBarrier,
+    executionSettings.tradeOver,
+    executionSettings.tradeUnder,
+    executionSettings.consecutiveCount,
+    executionSettings.entryDigits,
+    placeTrade,
+  ]);
+
   const syncDerivSettlements = useCallback(() => {
     if (ws.current && ws.current.readyState === WebSocket.OPEN) {
       try {
@@ -6164,6 +6484,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         dexHunterCountRef.current = 0;
         setDexHunterCount(0);
         lastAiTradeSignalKeyRef.current = null;
+        lastOverUnderMagicEpochRef.current = null;
         if (val) {
           consecutiveVirtualLossesRef.current = 0;
           setConsecutiveVirtualLosses(0);
@@ -6173,6 +6494,9 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
           setConsecutiveRealLosses(0);
           isVirtualShiftedRef.current = false;
           setIsVirtualShifted(false);
+          addUpStepRef.current = 0;
+          addUpStakeRef.current = 0;
+          setAddUpStep(0);
         }
         setIsMonitoring(val);
       }, 
@@ -6193,6 +6517,10 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         dexHunterCountRef.current = 0;
         setDexHunterCount(0);
         lastAiTradeSignalKeyRef.current = null;
+        lastOverUnderMagicEpochRef.current = null;
+        addUpStepRef.current = 0;
+        addUpStakeRef.current = 0;
+        setAddUpStep(0);
         setActiveRobotId(id);
       }, 
       matchedDigits, protocolStatus: {
@@ -6261,7 +6589,7 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       highestPeakValue: 0,
       resetDexPeak: () => setHistoricalAnalysis(null),
       fetchHistoricalData,
-      addUpStep: 0,
+      addUpStep,
       magicSignal,
       savedTokens,
       removeSavedToken,

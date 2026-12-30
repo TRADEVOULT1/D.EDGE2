@@ -17,6 +17,7 @@ import { MaximumLimitControl } from '@/components/dashboard/maximum-limit-contro
 
 export function OverUnderMagicControls() {
   const { 
+    markets,
     placeTrade, strategyParams, setStrategyParams, 
     executionSettings, setExecutionSettings, 
     isBotEnabled, setIsBotEnabled,
@@ -45,13 +46,13 @@ export function OverUnderMagicControls() {
   const underYield = getContractYield('UNDER', underBarrierValue);
   const underPercent = (underYield * 100).toFixed(1);
 
-  const multiMarketOptions = [
-    { id: 'R_10', label: 'Vol 10' },
-    { id: 'R_25', label: 'Vol 25' },
-    { id: 'R_50', label: 'Vol 50' },
-    { id: 'R_75', label: 'Vol 75' },
-    { id: 'R_100', label: 'Vol 100' },
-  ];
+  const multiMarketOptions = markets.map((m) => ({
+    id: m.symbol,
+    label: m.display_name
+      .replace(/\bIndex\b/i, '')
+      .replace(/\bVolatility\b/i, 'Vol')
+      .trim(),
+  }));
 
   const handleToggleMarket = (symbol: string) => {
     const current = strategyParams.magicSelectedMarkets || [];
@@ -108,7 +109,7 @@ export function OverUnderMagicControls() {
            </div>
            
            {strategyParams.magicMultiMarketEnabled && (
-             <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 animate-in slide-in-from-top-2 duration-300">
+             <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-2 max-h-40 overflow-y-auto pr-1 animate-in slide-in-from-top-2 duration-300">
                {multiMarketOptions.map((opt) => (
                  <div 
                    key={opt.id} 
@@ -307,7 +308,7 @@ export function OverUnderMagicControls() {
            <Label className="text-[9px] font-bold uppercase text-muted-foreground flex items-center gap-1.5">
              <Hash className="w-3 h-3" /> Classic Trigger (Consecutive Count)
            </Label>
-           <Input type="number" placeholder="Trigger after X digits..." className="h-9 font-code font-bold bg-background border-white/10" value={executionSettings.consecutiveCount} onChange={(e) => setExecutionSettings({ consecutiveCount: e.target.value })} />
+           <Input type="number" min="0" placeholder="0 or 1 = immediate, 2+ = consecutive streak..." className="h-9 font-code font-bold bg-background border-white/10" value={executionSettings.consecutiveCount} onChange={(e) => setExecutionSettings({ consecutiveCount: e.target.value })} />
         </div>
 
         <div className="space-y-1.5 border-t border-white/5 pt-4">
