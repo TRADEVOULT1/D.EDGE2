@@ -1679,26 +1679,43 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
           isHunterActiveRef.current = false;
           setIsHunterActive(false);
           isLastTradeHunterRef.current = false;
+          lastHunterTradeRef.current = null;
+          lastHunterMatchTargetsRef.current = [];
           dexHunterCountRef.current = 0;
           setDexHunterCount(0);
+          currentMartingaleLevelRef.current = 0;
+          setCurrentMartingaleLevel(0);
+          ratioRecoveryStateRef.current = { ...DEFAULT_RATIO_RECOVERY_STATE };
+          setRatioRecoveryState(DEFAULT_RATIO_RECOVERY_STATE);
+          consecutiveRealLossesRef.current = 0;
+          setConsecutiveRealLosses(0);
+          isVirtualShiftedRef.current = false;
+          setIsVirtualShifted(false);
+          consecutiveVirtualLossesRef.current = 0;
+          setConsecutiveVirtualLosses(0);
+          isHuntingInRealRef.current = false;
+          setIsHuntingInReal(false);
           addUpStepRef.current = 0;
           addUpStakeRef.current = 0;
           setAddUpStep(0);
           pendingTradesRef.current = [];
           setIsAutoTrading(false);
           applySyncedBalance(newBalance);
+          if (typeof window !== 'undefined') {
+            localStorage.removeItem(RATIO_RECOVERY_STATE_KEY);
+          }
 
           setTerminalMessage(
             hitTp
               ? {
                   type: 'tp',
                   title: 'TAKE PROFIT REACHED',
-                  description: `Target achieved! Session net profit reached +$${Math.abs(sessionNet).toFixed(2)}. Bot execution has been stopped.`,
+                  description: `Target achieved! Session net profit reached +$${Math.abs(sessionNet).toFixed(2)}. Stake has been reset to base ($${parseFloat(settingsRef.current.stake || '0').toFixed(2)}) and bot execution has been stopped.`,
                 }
               : {
                   type: 'sl',
                   title: 'STOP LOSS TRIGGERED',
-                  description: `Stop loss limit reached. Session net loss hit -$${Math.abs(sessionNet).toFixed(2)}. Bot execution has been stopped.`,
+                  description: `Stop loss limit reached. Session net loss hit -$${Math.abs(sessionNet).toFixed(2)}. Stake has been reset to base ($${parseFloat(settingsRef.current.stake || '0').toFixed(2)}) and bot execution has been stopped.`,
                 }
           );
           return;
@@ -1824,6 +1841,9 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         lastHunterMatchTargetsRef.current = [];
         dexHunterCountRef.current = 0;
         setDexHunterCount(0);
+        addUpStepRef.current = 0;
+        addUpStakeRef.current = 0;
+        setAddUpStep(0);
         ratioRecoveryStateRef.current = { ...DEFAULT_RATIO_RECOVERY_STATE };
         setRatioRecoveryState(DEFAULT_RATIO_RECOVERY_STATE);
         tradeTimerRef.current = freshTimer;
@@ -1883,7 +1903,13 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
         setIsHuntingInReal(false);
         consecutiveVirtualLossesRef.current = 0;
         setConsecutiveVirtualLosses(0);
+        addUpStepRef.current = 0;
+        addUpStakeRef.current = 0;
+        setAddUpStep(0);
         updateMartingaleLevel(0);
+        if (typeof window !== 'undefined') {
+          localStorage.removeItem(RATIO_RECOVERY_STATE_KEY);
+        }
 
         if (dexMaxMtgAction === 'stop') {
           activeTradeControllersRef.current.forEach((ctrl) => ctrl.abort());
@@ -6453,10 +6479,30 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
       clearHistory: () => {
         setHistory([]);
         historyRef.current = [];
+        currentMartingaleLevelRef.current = 0;
+        setCurrentMartingaleLevel(0);
+        consecutiveRealLossesRef.current = 0;
+        setConsecutiveRealLosses(0);
+        isVirtualShiftedRef.current = false;
+        setIsVirtualShifted(false);
+        consecutiveVirtualLossesRef.current = 0;
+        setConsecutiveVirtualLosses(0);
+        isHuntingInRealRef.current = false;
+        setIsHuntingInReal(false);
+        isHunterActiveRef.current = false;
+        setIsHunterActive(false);
+        isLastTradeHunterRef.current = false;
+        lastHunterTradeRef.current = null;
+        lastHunterMatchTargetsRef.current = [];
         dexHunterCountRef.current = 0;
         setDexHunterCount(0);
+        addUpStepRef.current = 0;
+        addUpStakeRef.current = 0;
+        setAddUpStep(0);
         ratioRecoveryStateRef.current = { ...DEFAULT_RATIO_RECOVERY_STATE };
         setRatioRecoveryState(DEFAULT_RATIO_RECOVERY_STATE);
+        lastAiTradeSignalKeyRef.current = null;
+        lastOverUnderMagicEpochRef.current = null;
         const isTradingRunning = isMonitoringRef.current || isMonitoringDexRef.current;
         const resetTimer = isTradingRunning
           ? { accumulatedMs: 0, startedAt: Date.now() }
