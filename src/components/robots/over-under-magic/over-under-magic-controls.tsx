@@ -308,7 +308,7 @@ export function OverUnderMagicControls() {
            <Label className="text-[9px] font-bold uppercase text-muted-foreground flex items-center gap-1.5">
              <Hash className="w-3 h-3" /> Classic Trigger (Consecutive Count)
            </Label>
-           <Input type="number" min="0" placeholder="0 or 1 = immediate, 2+ = consecutive streak..." className="h-9 font-code font-bold bg-background border-white/10" value={executionSettings.consecutiveCount} onChange={(e) => setExecutionSettings({ consecutiveCount: e.target.value })} />
+           <Input type="number" min="0" placeholder="Consecutive count of mask digits (e.g. 2 or 3)..." className="h-9 font-code font-bold bg-background border-white/10" value={executionSettings.consecutiveCount} onChange={(e) => setExecutionSettings({ consecutiveCount: e.target.value })} />
         </div>
 
         <div className="space-y-1.5 border-t border-white/5 pt-4">

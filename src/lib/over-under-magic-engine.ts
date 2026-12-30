@@ -83,10 +83,26 @@ export function evaluateOverUnderMagicSignal(
   const latestDigit = getDigit(ticks[0].quote, symbol);
   if (Number.isNaN(latestDigit)) return null;
 
-  // 1. Neural Trigger Mask (Entry Digits)
+  const parsedConsec = parseInt(String(consecutiveCountRaw ?? '1'), 10);
+
+  // 1. Neural Trigger Mask (Entry Digits) + Classic Trigger (Consecutive Count)
+  // When Entry Digits are provided (e.g. "1,2,3") and Consecutive Count is N (e.g. 2 or 3),
+  // wait until the last N consecutive ticks are ALL in the listed digits (in any order).
   const entryMask = parseEntryDigitsMask(entryDigitsRaw);
-  if (entryMask.size > 0 && !entryMask.has(latestDigit)) {
-    return null;
+  const maskReqConsec =
+    entryMask.size > 0
+      ? Number.isFinite(parsedConsec) && parsedConsec >= 1
+        ? parsedConsec
+        : 1
+      : 0;
+  if (entryMask.size > 0) {
+    if (ticks.length < maskReqConsec) return null;
+    for (let i = 0; i < maskReqConsec; i++) {
+      const d = getDigit(ticks[i].quote, symbol);
+      if (Number.isNaN(d) || !entryMask.has(d)) {
+        return null;
+      }
+    }
   }
 
   // 2. Compute Over/Under dominance over live tick stream (matches OverUnderBar)
@@ -120,18 +136,18 @@ export function evaluateOverUnderMagicSignal(
     chosenType = overPct >= underPct ? 'over' : 'under';
   }
 
-  // 5. Classic Trigger (Consecutive Count)
-  // Default '1' (or '0' / blank) does not block entryDigits or immediate firing.
-  // Values >= 2 require the latest N consecutive digits to match the direction.
-  const parsedConsec = parseInt(String(consecutiveCountRaw ?? '1'), 10);
-  const reqConsec = Number.isFinite(parsedConsec) && parsedConsec >= 2 ? parsedConsec : 0;
-  if (reqConsec >= 2) {
-    if (ticks.length < reqConsec) return null;
-    for (let i = 0; i < reqConsec; i++) {
-      const d = getDigit(ticks[i].quote, symbol);
-      if (Number.isNaN(d)) return null;
-      if (chosenType === 'over' && !(d > baseOverBarrier)) return null;
-      if (chosenType === 'under' && !(d < baseUnderBarrier)) return null;
+  // 5. Classic Trigger (Consecutive Count) when Neural Trigger Mask is blank
+  // Default '1' (or '0' / blank) fires immediately; values >= 2 require N consecutive digits on the chosen side.
+  if (entryMask.size === 0) {
+    const reqConsec = Number.isFinite(parsedConsec) && parsedConsec >= 2 ? parsedConsec : 0;
+    if (reqConsec >= 2) {
+      if (ticks.length < reqConsec) return null;
+      for (let i = 0; i < reqConsec; i++) {
+        const d = getDigit(ticks[i].quote, symbol);
+        if (Number.isNaN(d)) return null;
+        if (chosenType === 'over' && !(d > baseOverBarrier)) return null;
+        if (chosenType === 'under' && !(d < baseUnderBarrier)) return null;
+      }
     }
   }
 
