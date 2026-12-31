@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import { useDeriv } from '@/components/deriv-provider';
+import { useCopyTrade } from '@/components/copy-trade-provider';
 import { MarketSelector } from './market-selector';
 import { Button } from '@/components/ui/button';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
@@ -21,6 +22,7 @@ import {
   Sparkles,
   Calculator,
   Layers,
+  Copy,
 } from 'lucide-react';
 import { Switch } from '@/components/ui/switch';
 import { cn } from '@/lib/utils';
@@ -55,6 +57,7 @@ export function Header() {
     activeRobotId,
     setActiveRobotId,
   } = useDeriv();
+  const { openCopyTrade, enabledCount, isOpen: isCopyOpen } = useCopyTrade();
   const [isRefreshing, setIsRefreshing] = useState(false);
   const isSaveSettingsEnabled = sessionProtocol.isSaveSettingsEnabled;
 
@@ -185,14 +188,14 @@ export function Header() {
   return (
     <header className="w-full border-b bg-card/85 backdrop-blur-md shadow-sm md:sticky md:top-0 z-50">
       {/* Primary Top Row */}
-      <div className="h-12 md:h-16 flex items-center justify-between gap-2 md:gap-4 px-3 md:px-5 lg:px-8">
-        <div className="flex items-center gap-3 md:gap-4 shrink-0">
+      <div className="h-12 md:h-16 flex items-center justify-between gap-2 px-3 md:px-4 xl:px-6">
+        <div className="flex items-center gap-2 md:gap-3 shrink-0">
           <div className="flex items-center gap-2 shrink-0">
             <div className="w-8 h-8 md:w-9 md:h-9 bg-primary rounded-lg md:rounded-xl flex items-center justify-center text-white shadow-lg shadow-primary/20 shrink-0">
               <Zap className="w-4 h-4 md:w-5 md:h-5" />
             </div>
             <div className="flex flex-col">
-              <h1 className="text-lg font-black tracking-tight text-primary uppercase italic select-none hidden sm:block leading-none whitespace-nowrap">
+              <h1 className="text-base lg:text-lg font-black tracking-tight text-primary uppercase italic select-none hidden sm:block leading-none whitespace-nowrap">
                 D.EDGE
               </h1>
               {!isConnected && (
@@ -206,18 +209,18 @@ export function Header() {
           <div className="hidden sm:block h-5 w-px bg-white/10 shrink-0" aria-hidden="true" />
 
           {/* Desktop/Tablet Strategies Dropdown */}
-          <div className="hidden sm:flex items-center gap-2 shrink-0">
-            <span className="text-xs font-bold tracking-tight text-muted-foreground flex items-center gap-1.5 whitespace-nowrap shrink-0">
+          <div className="hidden sm:flex items-center gap-1.5 shrink-0">
+            <span className="hidden 2xl:flex text-xs font-bold tracking-tight text-muted-foreground items-center gap-1.5 whitespace-nowrap shrink-0">
               <Layers className="w-3.5 h-3.5 text-primary shrink-0" />
               Strategies
             </span>
             {renderStrategySelect(
-              "w-[155px] lg:w-[190px] h-9 bg-background border-primary/25 hover:border-primary/50 px-2.5 text-xs shrink-0"
+              "w-[148px] lg:w-[165px] xl:w-[180px] h-9 bg-background border-primary/25 hover:border-primary/50 px-2.5 text-xs shrink-0"
             )}
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 sm:gap-2 md:gap-2.5 lg:gap-3 min-w-0 justify-end">
+        <div className="flex items-center gap-1.5 md:gap-2 min-w-0 justify-end">
           {!isConnected && refreshCountdown !== null && (
             <Badge variant="destructive" className="hidden xl:flex bg-red-500/20 text-red-400 border-red-500/30 text-[9px] font-black uppercase tracking-widest px-2.5 py-1 items-center gap-1.5 shrink-0">
               <Timer className="w-3 h-3 animate-pulse" />
@@ -234,10 +237,34 @@ export function Header() {
 
           <MarketSelector />
 
+          {/* Copy Trade Trigger Button */}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={openCopyTrade}
+            aria-label="Open Copy Trade"
+            title="Copy Trade"
+            className={cn(
+              "h-9 px-2.5 gap-1.5 text-xs font-bold border transition-colors shrink-0",
+              isCopyOpen || enabledCount > 0
+                ? "bg-primary/15 border-primary/40 text-primary hover:bg-primary/25"
+                : "bg-white/5 border-white/10 text-foreground hover:bg-white/10"
+            )}
+          >
+            <Copy className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden sm:inline whitespace-nowrap">Copy Trade</span>
+            {enabledCount > 0 && (
+              <span className="px-1.5 py-0 rounded-full text-[9px] font-black bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
+                {enabledCount}
+              </span>
+            )}
+          </Button>
+
           {/* Desktop Save Settings Toggle */}
           <div
             className={cn(
-              "hidden lg:flex items-center gap-2 h-9 px-2.5 rounded-lg border transition-colors shrink-0",
+              "hidden lg:flex items-center gap-1.5 h-9 px-2 rounded-lg border transition-colors shrink-0",
               isSaveSettingsEnabled
                 ? "bg-primary/10 border-primary/40 text-primary"
                 : "bg-white/5 border-white/10 text-muted-foreground"
@@ -249,7 +276,7 @@ export function Header() {
                 isSaveSettingsEnabled ? "text-primary" : "text-muted-foreground"
               )}
             />
-            <span className="text-[11px] font-bold tracking-tight whitespace-nowrap text-foreground">
+            <span className="hidden xl:inline text-[11px] font-bold tracking-tight whitespace-nowrap text-foreground">
               Save Settings
             </span>
             <Switch
@@ -263,13 +290,13 @@ export function Header() {
           {authState.accounts.length > 0 && (
             <div className="hidden lg:block shrink-0">
               {renderAccountSelect(
-                "w-[150px] xl:w-[165px] h-9 text-xs font-bold bg-white/5 border-white/10 text-foreground px-2.5"
+                "w-[140px] xl:w-[155px] h-9 text-xs font-bold bg-white/5 border-white/10 text-foreground px-2"
               )}
             </div>
           )}
 
           {/* Desktop Balance + Avatar */}
-          <div className="hidden md:flex items-center gap-3 shrink-0">
+          <div className="hidden md:flex items-center gap-2.5 shrink-0">
             <div className="text-right flex flex-col">
               <div className="flex items-center gap-1 justify-end">
                 <ShieldCheck className={cn("w-3 h-3", isVirtualAccount ? "text-orange-400" : "text-green-500")} />
@@ -281,7 +308,7 @@ export function Header() {
                 {formattedBalance} <span className="text-[11px] font-bold text-muted-foreground">{displayCurrency}</span>
               </p>
             </div>
-            <Avatar className="hidden xl:flex w-9 h-9 border-2 border-primary/20 ring-2 ring-background ring-offset-2 ring-offset-primary/20 shrink-0">
+            <Avatar className="hidden 2xl:flex w-9 h-9 border-2 border-primary/20 ring-2 ring-background ring-offset-2 ring-offset-primary/20 shrink-0">
               <AvatarFallback className="bg-primary text-white font-bold text-[10px]">
                 {isVirtualAccount ? 'DEMO' : 'REAL'}
               </AvatarFallback>

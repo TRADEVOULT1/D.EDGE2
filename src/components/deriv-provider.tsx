@@ -10,7 +10,13 @@ import { evaluateOverUnderMagicSignal } from '@/lib/over-under-magic-engine';
 import { clearAllSymbolBacktestPacksFromStore, clearBacktestPackFromStore, deleteSymbolBacktestPackFromStore, getDerivVolatilityLimits, listSavedBacktestPackMetas, loadBacktestPackFromStore, loadSymbolBacktestPackFromStore, saveBacktestPackToStore, saveSymbolBacktestPackToStore, scanPatternsFromPrices } from '@/lib/backtest-pack';
 import { AdaptiveConcurrencyLimiter, DerivHistorySocketPool, buildTimeWindowSegments, fetchSegmentsParallel, mergeHistoryChunksFast, parseDerivHistoryBatch, type HistoryBatchRequest } from '@/lib/fast-history-downloader';
 import { FALLBACK_DERIV_MARKETS, filterOptionsSyntheticMarkets } from '@/lib/deriv-markets';
-import { executeDerivTrade, fetchDerivAccounts, requestDerivWsOtp } from '@/lib/deriv-client';
+import { executeDerivBulkTrade, executeDerivTrade, fetchDerivAccounts, requestDerivWsOtp } from '@/lib/deriv-client';
+import {
+  emitAtomicCopierPending,
+  emitAtomicCopierResults,
+  emitLiveTradeToCopiers,
+  getActiveAtomicCopiers,
+} from '@/lib/copy-trade-engine';
 import { recordClientPayoutSettlement } from '@/lib/payout-checklist-client';
 import { toast } from "@/hooks/use-toast";
 
@@ -4466,36 +4472,177 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
     const tradeCurrency = authState.currency || account.currency || 'USD';
     const tradeStakeFixed = stake.toFixed(2);
 
-    const executeDirectDerivTrade = async (sessionToken: string) => {
+    const executeDirectDerivTrade = async (sessionToken: string, includeCopiers: boolean) => {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 15000);
       activeTradeControllersRef.current.add(controller);
       try {
-        const tradeRes = await executeDerivTrade(
-          {
-            account_id: account.account_id,
-            is_virtual: account.is_virtual,
-            contract_type: contractTypeUpper,
+        const signalTimestamp = Date.now();
+        const signalId = `sig-${signalTimestamp}-${Math.random().toString(36).slice(2, 7)}`;
+        const atomicTargets = includeCopiers
+          ? getActiveAtomicCopiers(Boolean(account.is_virtual), account.account_id)
+          : [];
+
+        if (includeCopiers) {
+          // Stamp pending OPEN rows for same-mode atomic copiers at t=0ms
+          if (atomicTargets.length > 0) {
+            emitAtomicCopierPending({
+              batchId: signalId,
+              signal: {
+                masterTradeId: signalId,
+                symbol: targetSymbol,
+                contractType: contractTypeUpper,
+                type: params.type,
+                barrier: params.barrier,
+                stake: stake,
+                currency: tradeCurrency,
+                duration: 1,
+                durationUnit: 't',
+                timestamp: signalTimestamp,
+                source: 'single',
+                isVirtualTrade: false,
+              },
+              targets: atomicTargets,
+            });
+          }
+
+          // Synchronously fire opposite-mode REST copiers and legacy WS copiers at t=0ms (BEFORE awaiting Master!)
+          emitLiveTradeToCopiers({
+            masterTradeId: signalId,
             symbol: targetSymbol,
-            stake: tradeStakeFixed,
+            contractType: contractTypeUpper,
+            type: params.type,
             barrier: params.barrier,
+            stake: stake,
             currency: tradeCurrency,
             duration: 1,
-            duration_unit: 't',
-          },
-          sessionToken,
-          controller.signal
-        );
-
-        if (!tradeRes.ok || !tradeRes.data) {
-          return {
-            ok: false,
-            status: tradeRes.status,
-            error: tradeRes.error || 'Trade execution failed',
-          };
+            durationUnit: 't',
+            timestamp: signalTimestamp,
+            source: 'single',
+            isVirtualTrade: false,
+            excludeCopierIds: atomicTargets.map((t) => t.copierId),
+          });
         }
 
-        const tx = tradeRes.data;
+        let tx: { contract_id: string | number; transaction_id?: string | number; buy_price: number | string; payout?: number } | undefined;
+
+        if (atomicTargets.length > 0) {
+          const bulkRes = await executeDerivBulkTrade(
+            {
+              is_virtual: account.is_virtual,
+              contract_type: contractTypeUpper,
+              symbol: targetSymbol,
+              stake: tradeStakeFixed,
+              barrier: params.barrier,
+              currency: tradeCurrency,
+              duration: 1,
+              duration_unit: 't',
+            },
+            [
+              { token: sessionToken, account_id: account.account_id },
+              ...atomicTargets.map((t) => ({ token: t.token, account_id: t.accountId })),
+            ],
+            controller.signal
+          );
+
+          if (!bulkRes.ok || !bulkRes.data) {
+            // Batch-level HTTP error (e.g., bad copier token): mark copiers failed & retry Master alone safely!
+            emitAtomicCopierResults({
+              batchId: signalId,
+              results: atomicTargets.map((t) => ({
+                copierId: t.copierId,
+                accountId: t.accountId,
+                ok: false,
+                error: bulkRes.error || 'Batch rejected — retrying Master alone.',
+              })),
+            });
+            const soloRes = await executeDerivTrade(
+              {
+                account_id: account.account_id,
+                is_virtual: account.is_virtual,
+                contract_type: contractTypeUpper,
+                symbol: targetSymbol,
+                stake: tradeStakeFixed,
+                barrier: params.barrier,
+                currency: tradeCurrency,
+                duration: 1,
+                duration_unit: 't',
+              },
+              sessionToken,
+              controller.signal
+            );
+            if (!soloRes.ok || !soloRes.data) {
+              return {
+                ok: false,
+                status: soloRes.status,
+                error: soloRes.error || 'Trade execution failed',
+              };
+            }
+            tx = soloRes.data;
+          } else {
+            const masterRes = bulkRes.data[0];
+            // Immediately deliver every copier's confirmed transaction & trigger live WS settlement tracking
+            emitAtomicCopierResults({
+              batchId: signalId,
+              masterContractId: masterRes?.data?.contract_id,
+              results: atomicTargets.map((t, i) => {
+                const cRes = bulkRes.data![i + 1];
+                if (!cRes || !cRes.ok || !cRes.data) {
+                  return {
+                    copierId: t.copierId,
+                    accountId: t.accountId,
+                    ok: false,
+                    error: cRes?.error || 'Trade rejected by Deriv.',
+                  };
+                }
+                const bp = Number(cRes.data.buy_price);
+                const po = Number(cRes.data.payout);
+                return {
+                  copierId: t.copierId,
+                  accountId: t.accountId,
+                  ok: true,
+                  contractId: cRes.data.contract_id,
+                  ...(Number.isFinite(bp) && bp > 0 ? { buyPrice: bp } : {}),
+                  ...(Number.isFinite(po) && po > 0 ? { payout: po } : {}),
+                };
+              }),
+            });
+
+            if (!masterRes || !masterRes.ok || !masterRes.data) {
+              return {
+                ok: false,
+                status: 400,
+                error: masterRes?.error || 'Trade execution failed',
+              };
+            }
+            tx = masterRes.data;
+          }
+        } else {
+          const tradeRes = await executeDerivTrade(
+            {
+              account_id: account.account_id,
+              is_virtual: account.is_virtual,
+              contract_type: contractTypeUpper,
+              symbol: targetSymbol,
+              stake: tradeStakeFixed,
+              barrier: params.barrier,
+              currency: tradeCurrency,
+              duration: 1,
+              duration_unit: 't',
+            },
+            sessionToken,
+            controller.signal
+          );
+
+          if (!tradeRes.ok || !tradeRes.data) {
+            return {
+              ok: false,
+              status: tradeRes.status,
+              error: tradeRes.error || 'Trade execution failed',
+            };
+          }
+          tx = tradeRes.data;
+        }
         const buyPriceNum = Number(tx.buy_price) > 0 ? Number(tx.buy_price) : parseFloat(tradeStakeFixed);
         const txPayoutNum = Number(tx.payout);
         const derivedRatio =
@@ -4551,7 +4698,8 @@ export function DerivProvider({ children }: { children: React.ReactNode }) {
 
       for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
         try {
-          result = await executeDirectDerivTrade(sessionToken);
+          // Only dispatch to copiers on attempt 0 so retries on Master never double-trade copiers
+          result = await executeDirectDerivTrade(sessionToken, attempt === 0);
           if (result.ok || result.status === 401 || (result.status >= 400 && result.status < 500)) {
             break;
           }

@@ -166,6 +166,15 @@ export interface MultiMarketBacktestSummary {
   perMarket: MultiMarketBacktestPerMarketResult[];
   combinedTrades: MultiMarketCombinedTrade[];
   equityCurve: Array<{ epoch: number; combinedPnl: number }>;
+  sharedAccountStatus: 'survived' | 'stopped_tp' | 'stopped_sl' | 'blown';
+  sharedInitialBalance: number;
+  sharedFinalBalance: number;
+  sharedLowestBalance: number;
+  sharedTakeProfit: number;
+  sharedStopLoss: number;
+  sharedStopEpoch: number | null;
+  sharedStopSymbol: string | null;
+  sharedStopReason: string | null;
 }
 
 const SLOTS_STORAGE_KEY = 'dedge_multi_market_slots_v1';
@@ -426,11 +435,23 @@ export async function runPortfolioBacktestAsync(params: {
     pack: BacktestTickPack;
   }>;
   makePayoutRatioResolver: (symbol: string) => (contractType: string, barrier?: number) => number;
+  sharedAccount?: {
+    initialBalance: number;
+    takeProfit: number;
+    stopLoss: number;
+  };
   onProgress?: (progress: MultiMarketBacktestProgress) => void;
   shouldCancel?: () => boolean;
 }): Promise<MultiMarketBacktestSummary> {
-  const { entries, makePayoutRatioResolver, onProgress, shouldCancel } = params;
+  const { entries, makePayoutRatioResolver, sharedAccount, onProgress, shouldCancel } = params;
   const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const sharedInitialBalance = round2(
+    sharedAccount?.initialBalance && sharedAccount.initialBalance > 0
+      ? sharedAccount.initialBalance
+      : entries.reduce((s, e) => s + (e.slot.config.initialBalance || 100), 0) || 100
+  );
+  const sharedTakeProfit = Math.max(0, round2(sharedAccount?.takeProfit || 0));
+  const sharedStopLoss = Math.max(0, round2(sharedAccount?.stopLoss || 0));
 
   if (entries.length === 0) {
     return {
@@ -454,6 +475,15 @@ export async function runPortfolioBacktestAsync(params: {
       perMarket: [],
       combinedTrades: [],
       equityCurve: [],
+      sharedAccountStatus: 'survived',
+      sharedInitialBalance,
+      sharedFinalBalance: sharedInitialBalance,
+      sharedLowestBalance: sharedInitialBalance,
+      sharedTakeProfit,
+      sharedStopLoss,
+      sharedStopEpoch: null,
+      sharedStopSymbol: null,
+      sharedStopReason: null,
     };
   }
 
@@ -485,6 +515,11 @@ export async function runPortfolioBacktestAsync(params: {
   let combinedPnlRunning = 0;
   let combinedPeak = 0;
   let combinedMaxDd = 0;
+  let sharedLowestBalance = sharedInitialBalance;
+  let sharedAccountStatus: 'survived' | 'stopped_tp' | 'stopped_sl' | 'blown' = 'survived';
+  let sharedStopEpoch: number | null = null;
+  let sharedStopSymbol: string | null = null;
+  let sharedStopReason: string | null = null;
   let processedTicks = 0;
   let lastProgressAt = 0;
 
@@ -515,6 +550,15 @@ export async function runPortfolioBacktestAsync(params: {
         perMarket: [],
         combinedTrades: [],
         equityCurve: [],
+        sharedAccountStatus,
+        sharedInitialBalance,
+        sharedFinalBalance: round2(sharedInitialBalance + combinedPnlRunning),
+        sharedLowestBalance: round2(sharedLowestBalance),
+        sharedTakeProfit,
+        sharedStopLoss,
+        sharedStopEpoch,
+        sharedStopSymbol,
+        sharedStopReason,
       };
     }
 
@@ -575,10 +619,36 @@ export async function runPortfolioBacktestAsync(params: {
         const deltaNet = rt.state.netPnl - prevNet;
         if (deltaNet !== 0) {
           combinedPnlRunning = round2(combinedPnlRunning + deltaNet);
+          const equityNow = round2(sharedInitialBalance + combinedPnlRunning);
+          if (equityNow < sharedLowestBalance) sharedLowestBalance = equityNow;
           if (combinedPnlRunning > combinedPeak) combinedPeak = combinedPnlRunning;
           const dd = combinedPeak - combinedPnlRunning;
           if (dd > combinedMaxDd) combinedMaxDd = dd;
           rawEquityPoints.push({ epoch: bestEpoch, combinedPnl: combinedPnlRunning });
+
+          if (sharedAccount) {
+            if (sharedStopLoss > 0 && combinedPnlRunning <= -sharedStopLoss) {
+              sharedAccountStatus = 'stopped_sl';
+              sharedStopEpoch = bestEpoch;
+              sharedStopSymbol = rt.slot.marketName || rt.slot.symbol;
+              sharedStopReason = `Shared Stop Loss (-$${sharedStopLoss.toFixed(2)}) hit on ${sharedStopSymbol}`;
+              break;
+            }
+            if (equityNow <= 0) {
+              sharedAccountStatus = 'blown';
+              sharedStopEpoch = bestEpoch;
+              sharedStopSymbol = rt.slot.marketName || rt.slot.symbol;
+              sharedStopReason = `Account balance ($${sharedInitialBalance.toFixed(2)}) depleted on ${sharedStopSymbol}`;
+              break;
+            }
+            if (sharedTakeProfit > 0 && combinedPnlRunning >= sharedTakeProfit) {
+              sharedAccountStatus = 'stopped_tp';
+              sharedStopEpoch = bestEpoch;
+              sharedStopSymbol = rt.slot.marketName || rt.slot.symbol;
+              sharedStopReason = `Shared Take Profit (+$${sharedTakeProfit.toFixed(2)}) hit on ${sharedStopSymbol}`;
+              break;
+            }
+          }
         }
       }
     }
@@ -677,7 +747,16 @@ export async function runPortfolioBacktestAsync(params: {
     combinedMaxConsecutiveLossAmount: combinedStats.maxConsecutiveLossAmount,
     totalTrades: combinedTradesNewestFirst.length,
     perMarket,
-    combinedTrades: combinedTradesNewestFirst.slice(0, 1500),
+    combinedTrades: combinedTradesNewestFirst.slice(0, 2000),
     equityCurve,
+    sharedAccountStatus,
+    sharedInitialBalance,
+    sharedFinalBalance: round2(sharedInitialBalance + combinedStats.netPnl),
+    sharedLowestBalance: round2(sharedLowestBalance),
+    sharedTakeProfit,
+    sharedStopLoss,
+    sharedStopEpoch,
+    sharedStopSymbol,
+    sharedStopReason,
   };
 }

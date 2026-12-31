@@ -3,7 +3,13 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useDeriv } from '@/components/deriv-provider';
 import { useToast } from '@/hooks/use-toast';
-import { executeDerivTrade } from '@/lib/deriv-client';
+import { executeDerivBulkTrade, executeDerivTrade } from '@/lib/deriv-client';
+import {
+  emitAtomicCopierPending,
+  emitAtomicCopierResults,
+  emitLiveTradeToCopiers,
+  getActiveAtomicCopiers,
+} from '@/lib/copy-trade-engine';
 import {
   type BacktestConfig,
   type BacktestRunnerState,
@@ -577,6 +583,129 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
         Promise.all(
           newOpenBatch.map(async (bt) => {
             const contractTypeUpper = `DIGIT${bt.type.toUpperCase()}`;
+            const signalTimestamp = Date.now();
+            const signalId = `mm-${rt.slot.id}-${bt.id}-${signalTimestamp}`;
+            const atomicTargets = getActiveAtomicCopiers(Boolean(account.is_virtual), account.account_id);
+
+            if (atomicTargets.length > 0) {
+              emitAtomicCopierPending({
+                batchId: signalId,
+                signal: {
+                  masterTradeId: signalId,
+                  symbol: rt.slot.symbol,
+                  contractType: contractTypeUpper,
+                  type: bt.type,
+                  barrier: bt.barrier,
+                  stake: bt.stake,
+                  currency,
+                  duration: 1,
+                  durationUnit: 't',
+                  timestamp: signalTimestamp,
+                  source: 'multi',
+                  isVirtualTrade: false,
+                },
+                targets: atomicTargets,
+              });
+            }
+
+            // Fire opposite-mode REST & legacy WS copiers synchronously BEFORE awaiting Deriv
+            emitLiveTradeToCopiers({
+              masterTradeId: signalId,
+              symbol: rt.slot.symbol,
+              contractType: contractTypeUpper,
+              type: bt.type,
+              barrier: bt.barrier,
+              stake: bt.stake,
+              currency,
+              duration: 1,
+              durationUnit: 't',
+              timestamp: signalTimestamp,
+              source: 'multi',
+              isVirtualTrade: false,
+              excludeCopierIds: atomicTargets.map((t) => t.copierId),
+            });
+
+            if (atomicTargets.length > 0) {
+              const bulkRes = await executeDerivBulkTrade(
+                {
+                  is_virtual: account.is_virtual,
+                  contract_type: contractTypeUpper,
+                  symbol: rt.slot.symbol,
+                  stake: bt.stake.toFixed(2),
+                  barrier: bt.barrier,
+                  currency,
+                  duration: 1,
+                  duration_unit: 't',
+                },
+                [
+                  { token, account_id: account.account_id },
+                  ...atomicTargets.map((t) => ({ token: t.token, account_id: t.accountId })),
+                ]
+              );
+
+              if (!bulkRes.ok || !bulkRes.data) {
+                emitAtomicCopierResults({
+                  batchId: signalId,
+                  results: atomicTargets.map((t) => ({
+                    copierId: t.copierId,
+                    accountId: t.accountId,
+                    ok: false,
+                    error: bulkRes.error || 'Batch rejected — retrying Master alone.',
+                  })),
+                });
+                const soloRes = await executeDerivTrade(
+                  {
+                    account_id: account.account_id,
+                    is_virtual: account.is_virtual,
+                    contract_type: contractTypeUpper,
+                    symbol: rt.slot.symbol,
+                    stake: bt.stake.toFixed(2),
+                    barrier: bt.barrier,
+                    currency,
+                    duration: 1,
+                    duration_unit: 't',
+                  },
+                  token
+                );
+                return { bt, res: soloRes };
+              }
+
+              const masterRes = bulkRes.data[0];
+              emitAtomicCopierResults({
+                batchId: signalId,
+                masterContractId: masterRes?.data?.contract_id,
+                results: atomicTargets.map((t, i) => {
+                  const cRes = bulkRes.data![i + 1];
+                  if (!cRes || !cRes.ok || !cRes.data) {
+                    return {
+                      copierId: t.copierId,
+                      accountId: t.accountId,
+                      ok: false,
+                      error: cRes?.error || 'Trade rejected by Deriv.',
+                    };
+                  }
+                  const bp = Number(cRes.data.buy_price);
+                  const po = Number(cRes.data.payout);
+                  return {
+                    copierId: t.copierId,
+                    accountId: t.accountId,
+                    ok: true,
+                    contractId: cRes.data.contract_id,
+                    ...(Number.isFinite(bp) && bp > 0 ? { buyPrice: bp } : {}),
+                    ...(Number.isFinite(po) && po > 0 ? { payout: po } : {}),
+                  };
+                }),
+              });
+
+              return {
+                bt,
+                res:
+                  masterRes && masterRes.ok && masterRes.data
+                    ? { ok: true, status: bulkRes.status, data: masterRes.data }
+                    : { ok: false, status: 400, error: masterRes?.error || 'Trade rejected' },
+              };
+            }
+
             const res = await executeDerivTrade(
               {
                 account_id: account.account_id,

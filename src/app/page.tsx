@@ -9,6 +9,8 @@ import { TotalPnlBar } from '@/components/dashboard/total-pnl-bar';
 import { OverUnderBar } from '@/components/dashboard/over-under-bar';
 import { MultiMarketLiveDesk } from '@/components/dashboard/multi-market-live-desk';
 import { MultiMarketLiveProvider } from '@/components/multi-market-live-provider';
+import { CopyTradeProvider } from '@/components/copy-trade-provider';
+import { CopyTradeWindow } from '@/components/dashboard/copy-trade-window';
 import { AdminView } from '@/components/admin/admin-view';
 import { Loader2, PartyPopper, ShieldAlert, WifiOff, RefreshCw } from 'lucide-react';
 import {
@@ -166,6 +168,7 @@ function AppContent() {
           </div>
         </AlertDialogContent>
       </AlertDialog>
+      <CopyTradeWindow />
     </div>
   );
 }
@@ -174,7 +177,9 @@ export default function Home() {
   return (
     <DerivProvider>
       <MultiMarketLiveProvider>
-        <AppContent />
+        <CopyTradeProvider>
+          <AppContent />
+        </CopyTradeProvider>
       </MultiMarketLiveProvider>
     </DerivProvider>
   );

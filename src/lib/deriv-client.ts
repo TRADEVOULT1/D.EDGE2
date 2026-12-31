@@ -275,6 +275,138 @@ export async function executeDerivTrade(
   };
 }
 
+export interface DerivBulkAccountEntry {
+  token: string;
+  account_id: string;
+}
+
+export interface DerivBulkAccountResult {
+  account_id: string;
+  ok: boolean;
+  data?: DerivTradeResponseData;
+  error?: string;
+  code?: string;
+}
+
+export async function executeDerivBulkTrade(
+  params: Omit<DerivTradeRequest, 'account_id'> & { is_virtual: boolean },
+  accounts: DerivBulkAccountEntry[],
+  signal?: AbortSignal
+): Promise<DerivApiResult<DerivBulkAccountResult[]>> {
+  const stakeNum = parseFloat(String(params.stake));
+  const validAccounts = accounts.filter((a) => a.token && a.account_id);
+  if (validAccounts.length === 0 || !params.contract_type || !params.symbol || !(stakeNum > 0)) {
+    return { ok: false, status: 400, error: 'Missing or invalid bulk trade parameters' };
+  }
+
+  const endpoint = params.is_virtual
+    ? 'https://api.derivws.com/trading/v1/options/contracts/bulk-purchase/demo'
+    : 'https://api.derivws.com/trading/v1/options/contracts/bulk-purchase/real';
+
+  const barrierRequiredTypes = ['DIGITOVER', 'DIGITUNDER', 'DIGITMATCH', 'DIGITDIFF'];
+  const needsBarrier = barrierRequiredTypes.includes(params.contract_type);
+
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    cache: 'no-store',
+    signal,
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'Deriv-App-ID': DEFAULT_DERIV_APP_ID,
+    },
+    body: JSON.stringify({
+      contract_parameters: {
+        contract_type: params.contract_type,
+        underlying_symbol: params.symbol,
+        currency: params.currency || 'USD',
+        amount: stakeNum,
+        basis: 'stake',
+        duration: params.duration ?? 1,
+        duration_unit: params.duration_unit || 't',
+        ...(needsBarrier && params.barrier !== undefined && params.barrier !== ''
+          ? { barrier: String(params.barrier) }
+          : {}),
+      },
+      accounts: validAccounts.map((a) => ({
+        token: a.token,
+        account_id: a.account_id,
+      })),
+    }),
+  });
+
+  const rawText = await response.text();
+  let json: any = null;
+  if (rawText && rawText.trim()) {
+    try {
+      json = JSON.parse(rawText);
+    } catch {
+      json = null;
+    }
+  }
+
+  if (!response.ok) {
+    const errorMsg =
+      json?.error?.message ||
+      json?.errors?.[0]?.message ||
+      json?.message ||
+      `Broker error (HTTP ${response.status})`;
+    return { ok: false, status: response.status, error: errorMsg, details: json };
+  }
+
+  const transactions: any[] = Array.isArray(json?.data?.transactions)
+    ? json.data.transactions
+    : [];
+  if (transactions.length === 0) {
+    return {
+      ok: false,
+      status: 502,
+      error: 'Broker Audit Failure: No transactions returned',
+      details: json,
+    };
+  }
+
+  // Match each transaction back to its account_id (prefer explicit account_id, fallback to index)
+  const byAccountId = new Map<string, any>();
+  for (const tx of transactions) {
+    if (tx && tx.account_id) {
+      byAccountId.set(String(tx.account_id), tx);
+    }
+  }
+
+  const results: DerivBulkAccountResult[] = validAccounts.map((acc, idx) => {
+    const tx = byAccountId.get(acc.account_id) ?? transactions[idx];
+    if (!tx) {
+      return {
+        account_id: acc.account_id,
+        ok: false,
+        error: 'No transaction returned for account',
+      };
+    }
+    if (tx.error) {
+      return {
+        account_id: acc.account_id,
+        ok: false,
+        error: tx.error.message || 'Trade Authorization Denied',
+        code: tx.error.code,
+      };
+    }
+    const txPayoutNum = Number(tx.payout);
+    return {
+      account_id: acc.account_id,
+      ok: true,
+      data: {
+        contract_id: tx.contract_id,
+        transaction_id: tx.transaction_id,
+        buy_price: tx.buy_price,
+        ...(Number.isFinite(txPayoutNum) && txPayoutNum > 0 ? { payout: txPayoutNum } : {}),
+      },
+    };
+  });
+
+  return { ok: true, status: response.status, data: results };
+}
+
 export async function exchangeDerivOAuthToken(params: {
   code: string;
   code_verifier: string;
