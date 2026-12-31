@@ -7,6 +7,8 @@ import { Header } from '@/components/dashboard/header';
 import { TickTape } from '@/components/dashboard/tick-tape';
 import { TotalPnlBar } from '@/components/dashboard/total-pnl-bar';
 import { OverUnderBar } from '@/components/dashboard/over-under-bar';
+import { MultiMarketLiveDesk } from '@/components/dashboard/multi-market-live-desk';
+import { MultiMarketLiveProvider } from '@/components/multi-market-live-provider';
 import { AdminView } from '@/components/admin/admin-view';
 import { Loader2, PartyPopper, ShieldAlert, WifiOff, RefreshCw } from 'lucide-react';
 import {
@@ -121,6 +123,7 @@ function AppContent() {
       <main className="flex-1 p-3 md:p-6 lg:p-8 max-w-7xl mx-auto w-full space-y-4 md:space-y-5">
         <section><TickTape /></section>
         <section><TotalPnlBar /></section>
+        <section><MultiMarketLiveDesk /></section>
         <section><OverUnderBar /></section>
         <RobotView />
       </main>
@@ -170,7 +173,9 @@ function AppContent() {
 export default function Home() {
   return (
     <DerivProvider>
-      <AppContent />
+      <MultiMarketLiveProvider>
+        <AppContent />
+      </MultiMarketLiveProvider>
     </DerivProvider>
   );
 }

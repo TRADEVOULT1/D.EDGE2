@@ -405,4 +405,12 @@ export interface DerivContextType {
   cancelBacktestSync: () => void;
   clearBacktestPack: () => Promise<void>;
   applyBacktestPatternsToDex: (patterns: DiscoveredPattern[], totalSamples: number) => void;
+  registerMultiMarketStreamListener: (
+    listener: (
+      event:
+        | { type: 'tick'; symbol: string; quote: number; epoch: number }
+        | { type: 'history'; symbol: string; times: number[]; prices: number[] }
+    ) => void
+  ) => () => void;
+  syncMultiMarketSubscriptions: (symbols: string[], options?: { forceRefresh?: boolean }) => void;
 }

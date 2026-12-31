@@ -34,7 +34,7 @@ import {
 } from '@/components/ui/table';
 import { useDeriv } from '@/components/deriv-provider';
 import { useToast } from '@/hooks/use-toast';
-import { getDerivVolatilityLimits } from '@/lib/backtest-pack';
+import { getDerivVolatilityLimits, loadSymbolBacktestPackFromStore } from '@/lib/backtest-pack';
 import {
   BACKTEST_STRATEGIES,
   type BacktestAnalysisProgress,
@@ -50,6 +50,8 @@ import {
   stepBacktestRunner,
 } from '@/lib/backtest-engine';
 import {
+  type MultiMarketIndividualOptimizationSummary,
+  type MultiMarketOptimizationProgress,
   type OptimizationConstraints,
   type OptimizationProgress,
   type OptimizationSummary,
@@ -57,27 +59,39 @@ import {
   type OptimizerAiMode,
   type OptimizerResetMode,
   type OptimizerScanDepth,
+  type OptimizerScopeMode,
+  type UnifiedCrossMarketCandidate,
+  type UnifiedCrossMarketOptimizationSummary,
   optimizeBacktestStrategyAsync,
+  optimizeMultipleMarketsIndividuallyAsync,
+  optimizeUnifiedCrossMarketAsync,
 } from '@/lib/backtest-optimizer';
-import { getMarketPrecision } from '@/lib/simulation-engine';
+import { getContractYieldKey } from '@/lib/ratio-recovery';
+import { TARGET_NET_YIELDS, getMarketPrecision } from '@/lib/simulation-engine';
+import type { BacktestTickPack } from '@/lib/deriv-types';
 import {
   AlertTriangle,
   Archive,
   BarChart3,
   CalendarDays,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Database,
   Download,
   FastForward,
   FlaskConical,
   Gauge,
+  Globe,
   History,
   Layers,
   Loader2,
   Minus,
   Pause,
   Play,
+  Plus,
   RefreshCw,
+  Rocket,
   RotateCcw,
   Search,
   ShieldCheck,
@@ -90,7 +104,9 @@ import {
   X,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { useMultiMarketLive } from '@/components/multi-market-live-provider';
 import { MultiMarketScannerDialog } from './multi-market-scanner-dialog';
+import { PortfolioBacktestTab } from './portfolio-backtest-tab';
 
 interface BacktestPackPanelProps {
   open: boolean;
@@ -132,8 +148,11 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
     setIsHunterEnabled,
     setActiveRobotId,
     getContractYield,
+    payoutChecklist,
+    contractYields,
     backtestPack,
     savedBacktestPackMetas,
+    loadSavedBacktestPack,
     backtestSyncProgress,
     backtestAppendLive,
     setBacktestAppendLive,
@@ -144,6 +163,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
     clearBacktestPack,
     applyBacktestPatternsToDex,
   } = useDeriv();
+  const { addSlots: addMultiLiveSlots, slotConfigs: multiLiveSlotConfigs } = useMultiMarketLive();
   const { toast } = useToast();
 
   const activeMarket = markets.find((m) => m.symbol === selectedSymbol);
@@ -261,7 +281,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
   const [runner, setRunner] = useState<BacktestRunnerState>(() =>
     createInitialBacktestState(initialBalanceDefault)
   );
-  const [workspaceTab, setWorkspaceTab] = useState<'replay' | 'optimizer'>('replay');
+  const [workspaceTab, setWorkspaceTab] = useState<'replay' | 'optimizer' | 'portfolio'>('replay');
   const [isAnalyzingAll, setIsAnalyzingAll] = useState(false);
   const [analysisProgress, setAnalysisProgress] = useState<BacktestAnalysisProgress | null>(null);
   const [visibleTradesLimit, setVisibleTradesLimit] = useState(200);
@@ -307,11 +327,61 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
     };
   });
   const [isOptimizing, setIsOptimizing] = useState(false);
+  const [optScope, setOptScope] = useState<OptimizerScopeMode>('single');
+  const [optSelectedSymbols, setOptSelectedSymbols] = useState<string[]>([]);
   const [optProgress, setOptProgress] = useState<OptimizationProgress | null>(null);
+  const [multiOptProgress, setMultiOptProgress] = useState<MultiMarketOptimizationProgress | null>(null);
   const [optSummary, setOptSummary] = useState<OptimizationSummary | null>(null);
+  const [multiIndividualSummary, setMultiIndividualSummary] =
+    useState<MultiMarketIndividualOptimizationSummary | null>(null);
+  const [multiUnifiedSummary, setMultiUnifiedSummary] =
+    useState<UnifiedCrossMarketOptimizationSummary | null>(null);
+  const [expandedIndividualMarket, setExpandedIndividualMarket] = useState<Record<string, boolean>>({});
   const cancelOptRef = useRef(false);
+  const pendingReplayLoadRef = useRef<{
+    sig: string;
+    config: BacktestConfig;
+    state: BacktestRunnerState;
+  } | null>(null);
   const [appliedLiveTag, setAppliedLiveTag] = useState<string | null>(null);
   const appliedLiveTimerRef = useRef<number | null>(null);
+
+  const savedMetaBySymbol = useMemo(() => {
+    const map = new Map<string, (typeof savedBacktestPackMetas)[number]>();
+    for (const meta of savedBacktestPackMetas) {
+      map.set(meta.symbol, meta);
+    }
+    return map;
+  }, [savedBacktestPackMetas]);
+
+  const marketNameBySymbol = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of markets) {
+      map.set(m.symbol, m.display_name || m.symbol);
+    }
+    return map;
+  }, [markets]);
+
+  // Keep selected multi-market symbols synced with available saved packs
+  useEffect(() => {
+    if (savedBacktestPackMetas.length === 0) {
+      setOptSelectedSymbols([]);
+      return;
+    }
+    setOptSelectedSymbols((prev) => {
+      const valid = prev.filter((s) => savedMetaBySymbol.has(s));
+      if (valid.length > 0) return valid;
+      return savedBacktestPackMetas.map((m) => m.symbol);
+    });
+  }, [savedBacktestPackMetas, savedMetaBySymbol]);
+
+  const selectedValidOptSymbols = useMemo(
+    () => optSelectedSymbols.filter((s) => {
+      const meta = savedMetaBySymbol.get(s);
+      return meta !== undefined && meta.tickCount >= 20;
+    }),
+    [optSelectedSymbols, savedMetaBySymbol]
+  );
 
   useEffect(() => {
     return () => {
@@ -331,6 +401,41 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
   const yieldResolverRef = useRef(getContractYield);
   yieldResolverRef.current = getContractYield;
 
+  const payoutChecklistRef = useRef(payoutChecklist);
+  payoutChecklistRef.current = payoutChecklist;
+
+  const contractYieldsRef = useRef(contractYields);
+  contractYieldsRef.current = contractYields;
+
+  const makeSymbolYieldResolver = useCallback((sym: string) => {
+    return (type: string, barrier?: number | string): number => {
+      const key = getContractYieldKey(type, barrier);
+      const entry = payoutChecklistRef.current[`${sym}_${key}`];
+      if (entry && Number.isFinite(entry.payoutRatio) && entry.payoutRatio > 0.01) {
+        return entry.payoutRatio;
+      }
+      const liveYield = contractYieldsRef.current[`${sym}_${key}`];
+      if (liveYield !== undefined && Number.isFinite(liveYield) && liveYield > 0.01) {
+        return liveYield;
+      }
+      const clean = String(type || '').toLowerCase().replace(/^digit/, '');
+      if (clean.includes('even') || clean.includes('odd')) return TARGET_NET_YIELDS['even_odd'] ?? 0.90;
+      if (clean.includes('match')) return TARGET_NET_YIELDS['match_any'] ?? 7.90;
+      if (clean.includes('diff')) return TARGET_NET_YIELDS['diff_any'] ?? 0.091;
+      if (clean.includes('over')) {
+        const bVal = barrier !== undefined && barrier !== '' ? Math.floor(Number(barrier)) : 4;
+        const fallback = TARGET_NET_YIELDS[`over_${bVal}`];
+        return fallback !== undefined && fallback > 0.01 ? fallback : 0.90;
+      }
+      if (clean.includes('under')) {
+        const bVal = barrier !== undefined && barrier !== '' ? Math.floor(Number(barrier)) : 5;
+        const fallback = TARGET_NET_YIELDS[`under_${bVal}`];
+        return fallback !== undefined && fallback > 0.01 ? fallback : 0.90;
+      }
+      return 0.90;
+    };
+  }, []);
+
   const appendLiveRef = useRef(backtestAppendLive);
   appendLiveRef.current = backtestAppendLive;
 
@@ -344,14 +449,25 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
     if (prevPackSigRef.current !== packSignature) {
       prevPackSigRef.current = packSignature;
       cancelAnalysisRef.current = true;
-      cancelOptRef.current = true;
       setIsAnalyzingAll(false);
       setAnalysisProgress(null);
-      setIsOptimizing(false);
-      setOptProgress(null);
       setOptSummary(null);
       setVisibleTradesLimit(200);
       setSelectedHistoryDate(null);
+
+      // If switching packs directly from a multi-market optimization card, preserve its exact config & verified trades
+      const pending = pendingReplayLoadRef.current;
+      if (pending && pending.sig === packSignature) {
+        pendingReplayLoadRef.current = null;
+        setConfig(pending.config);
+        setRunner(pending.state);
+        return;
+      }
+
+      cancelOptRef.current = true;
+      setIsOptimizing(false);
+      setOptProgress(null);
+      setMultiOptProgress(null);
       setRunner(createInitialBacktestState(configRef.current.initialBalance));
     }
   }, [packSignature]);
@@ -561,11 +677,60 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
   }, [buildConfigFromLive]);
 
   const handleRunOptimization = useCallback(async () => {
-    const activePack = packRef.current;
-    if (!activePack || activePack.tickCount < 20) return;
-
     if (isOptimizing) {
       cancelOptRef.current = true;
+      return;
+    }
+
+    if (optScope === 'single') {
+      const activePack = packRef.current;
+      if (!activePack || activePack.tickCount < 20) return;
+
+      cancelAnalysisRef.current = true;
+      setIsAnalyzingAll(false);
+      setAnalysisProgress(null);
+      setRunner((prev) => (prev.status === 'running' ? { ...prev, status: 'paused' } : prev));
+
+      cancelOptRef.current = false;
+      setIsOptimizing(true);
+      setOptSummary(null);
+      setMultiOptProgress(null);
+      setOptProgress({
+        phase: 'signals',
+        label: 'Preparing strategy optimizer...',
+        testedCount: 0,
+        totalCount: 1,
+        percent: 1,
+        passedCount: 0,
+        bestNetPnl: null,
+      });
+
+      try {
+        const summary = await optimizeBacktestStrategyAsync({
+          pack: activePack,
+          baseConfig: configRef.current,
+          constraints: optConstraints,
+          payoutRatioResolver: yieldResolverRef.current,
+          onProgress: (p) => setOptProgress(p),
+          shouldCancel: () => cancelOptRef.current,
+        });
+        if (!summary.cancelled) {
+          setOptSummary(summary);
+        }
+      } finally {
+        setIsOptimizing(false);
+        setOptProgress(null);
+      }
+      return;
+    }
+
+    // Multi-market modes: load every selected saved pack from IndexedDB
+    if (selectedValidOptSymbols.length === 0) {
+      toast({
+        title: 'Select Saved Markets',
+        description: 'Choose at least one downloaded market (or open Download Markets) to run multi-market optimization.',
+        variant: 'destructive',
+      });
       return;
     }
 
@@ -576,34 +741,86 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
 
     cancelOptRef.current = false;
     setIsOptimizing(true);
-    setOptSummary(null);
-    setOptProgress({
+    setOptProgress(null);
+    setMultiOptProgress({
+      mode: optScope,
       phase: 'signals',
-      label: 'Preparing strategy optimizer...',
+      label: `Loading ${selectedValidOptSymbols.length} saved market pack${selectedValidOptSymbols.length === 1 ? '' : 's'}...`,
+      marketIndex: 0,
+      totalMarkets: selectedValidOptSymbols.length,
       testedCount: 0,
       totalCount: 1,
       percent: 1,
       passedCount: 0,
-      bestNetPnl: null,
     });
 
     try {
-      const summary = await optimizeBacktestStrategyAsync({
-        pack: activePack,
-        baseConfig: configRef.current,
-        constraints: optConstraints,
-        payoutRatioResolver: yieldResolverRef.current,
-        onProgress: (p) => setOptProgress(p),
-        shouldCancel: () => cancelOptRef.current,
-      });
-      if (!summary.cancelled) {
-        setOptSummary(summary);
+      const loaded = await Promise.all(
+        selectedValidOptSymbols.map(async (sym) => {
+          const pack =
+            packRef.current?.symbol === sym && packRef.current.tickCount >= 20
+              ? packRef.current
+              : await loadSymbolBacktestPackFromStore(sym);
+          if (!pack || pack.tickCount < 20) return null;
+          const resolvedName = marketNameBySymbol.get(sym) || pack.marketName || sym;
+          return pack.marketName ? pack : { ...pack, marketName: resolvedName };
+        })
+      );
+      const validItems = loaded.filter((x): x is BacktestTickPack => x !== null);
+
+      if (validItems.length === 0) {
+        toast({
+          title: 'No Usable Market Data',
+          description: 'Selected markets did not have enough saved ticks to optimize.',
+          variant: 'destructive',
+        });
+        return;
+      }
+
+      if (optScope === 'multi_individual') {
+        setMultiIndividualSummary(null);
+        const summary = await optimizeMultipleMarketsIndividuallyAsync({
+          packs: validItems,
+          baseConfig: configRef.current,
+          constraints: optConstraints,
+          makePayoutRatioResolver: makeSymbolYieldResolver,
+          onProgress: (p) => setMultiOptProgress(p),
+          shouldCancel: () => cancelOptRef.current,
+        });
+        if (!summary.cancelled) {
+          setMultiIndividualSummary(summary);
+          const firstWithWinner = summary.entries.find((e) => e.summary.results.length > 0);
+          if (firstWithWinner) {
+            setExpandedIndividualMarket({ [firstWithWinner.symbol]: false });
+          }
+        }
+      } else {
+        setMultiUnifiedSummary(null);
+        const summary = await optimizeUnifiedCrossMarketAsync({
+          packs: validItems,
+          baseConfig: configRef.current,
+          constraints: optConstraints,
+          makePayoutRatioResolver: makeSymbolYieldResolver,
+          onProgress: (p) => setMultiOptProgress(p),
+          shouldCancel: () => cancelOptRef.current,
+        });
+        if (!summary.cancelled) {
+          setMultiUnifiedSummary(summary);
+        }
       }
     } finally {
       setIsOptimizing(false);
-      setOptProgress(null);
+      setMultiOptProgress(null);
     }
-  }, [isOptimizing, optConstraints]);
+  }, [
+    isOptimizing,
+    optScope,
+    optConstraints,
+    selectedValidOptSymbols,
+    marketNameBySymbol,
+    makeSymbolYieldResolver,
+    toast,
+  ]);
 
   const handleApplyOptimizedResult = useCallback(
     (result: OptimizedCandidateResult, mode: 'view_trades' | 'live_replay') => {
@@ -623,8 +840,69 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
     []
   );
 
+  const handleApplyMultiMarketResult = useCallback(
+    async (
+      symbol: string,
+      targetConfig: BacktestConfig,
+      verifiedState: BacktestRunnerState | undefined,
+      mode: 'view_trades' | 'live_replay'
+    ) => {
+      cancelAnalysisRef.current = true;
+      setIsAnalyzingAll(false);
+      setAnalysisProgress(null);
+      setVisibleTradesLimit(200);
+      setSelectedHistoryDate(null);
+
+      const nextState =
+        mode === 'view_trades' && verifiedState
+          ? verifiedState
+          : createInitialBacktestState(targetConfig.initialBalance);
+
+      if (packRef.current?.symbol === symbol) {
+        setConfig(targetConfig);
+        setRunner(nextState);
+        setWorkspaceTab('replay');
+        return;
+      }
+
+      // Queue exact config & state so packSignature effect applies them after loadSavedBacktestPack updates backtestPack
+      const meta = savedMetaBySymbol.get(symbol);
+      if (meta) {
+        pendingReplayLoadRef.current = {
+          sig: `${meta.symbol}-${meta.syncedAt}`,
+          config: targetConfig,
+          state: nextState,
+        };
+      }
+      const loaded = await loadSavedBacktestPack(symbol);
+      if (!loaded) {
+        pendingReplayLoadRef.current = null;
+        toast({
+          title: 'Market Pack Missing',
+          description: `Could not load saved tick pack for ${symbol}.`,
+          variant: 'destructive',
+        });
+        return;
+      }
+      pendingReplayLoadRef.current = {
+        sig: `${loaded.symbol}-${loaded.syncedAt}`,
+        config: targetConfig,
+        state: nextState,
+      };
+      setConfig(targetConfig);
+      setRunner(nextState);
+      setWorkspaceTab('replay');
+    },
+    [loadSavedBacktestPack, savedMetaBySymbol, toast]
+  );
+
   const applyConfigToLiveMarket = useCallback(
-    (c: BacktestConfig, tagKey: string, summaryLabel: string) => {
+    (
+      c: BacktestConfig,
+      tagKey: string,
+      summaryLabel: string,
+      targetSymbolOverride?: string
+    ) => {
       const robotMap: Record<
         BacktestStrategyId,
         'calculation_dex' | 'continuity' | 'ai_trade' | 'over_under_magic' | 'digit_match'
@@ -649,9 +927,9 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
         digit_match: 'digit_match',
       };
 
-      const targetSymbol = backtestPack?.symbol || selectedSymbol;
-      if (backtestPack?.symbol && backtestPack.symbol !== selectedSymbol) {
-        setSelectedSymbol(backtestPack.symbol);
+      const targetSymbol = targetSymbolOverride || backtestPack?.symbol || selectedSymbol;
+      if (targetSymbol && targetSymbol !== selectedSymbol) {
+        setSelectedSymbol(targetSymbol);
       }
 
       setActiveRobotId(robotMap[c.strategy]);
@@ -746,11 +1024,26 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
   );
 
   const handleApplyOptimizedToLive = useCallback(
-    (result: OptimizedCandidateResult) => {
-      const tagKey = `opt-${result.rank}-${result.summary}`;
-      applyConfigToLiveMarket(result.config, tagKey, result.summary);
+    (result: OptimizedCandidateResult, symbolOverride?: string) => {
+      const tagKey = symbolOverride
+        ? `multi-ind-${symbolOverride}-${result.rank}-${result.summary}`
+        : `opt-${result.rank}-${result.summary}`;
+      applyConfigToLiveMarket(result.config, tagKey, result.summary, symbolOverride);
     },
     [applyConfigToLiveMarket]
+  );
+
+  const handleApplyUnifiedToLive = useCallback(
+    (cand: UnifiedCrossMarketCandidate, symbolOverride?: string) => {
+      const targetSym =
+        symbolOverride ||
+        cand.perMarket.find((pm) => pm.symbol === selectedSymbol)?.symbol ||
+        cand.perMarket[0]?.symbol ||
+        selectedSymbol;
+      const tagKey = `multi-uni-${cand.rank}-${cand.summary}`;
+      applyConfigToLiveMarket(cand.config, tagKey, cand.summary, targetSym);
+    },
+    [applyConfigToLiveMarket, selectedSymbol]
   );
 
   const handleApplyBacktestToLive = useCallback(() => {
@@ -1372,7 +1665,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                   >
                     <Sparkles className="w-3.5 h-3.5" />
                     Strategy Optimizer
-                    {optSummary && !optSummary.cancelled && (
+                    {optScope === 'single' && optSummary && !optSummary.cancelled && (
                       <span
                         className={cn(
                           'ml-1 px-1.5 py-0.2 rounded text-[10px] font-code font-bold tabular-nums',
@@ -1382,6 +1675,61 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                         )}
                       >
                         {optSummary.results.length} found
+                      </span>
+                    )}
+                    {optScope === 'multi_individual' &&
+                      multiIndividualSummary &&
+                      !multiIndividualSummary.cancelled && (
+                        <span
+                          className={cn(
+                            'ml-1 px-1.5 py-0.2 rounded text-[10px] font-code font-bold tabular-nums',
+                            workspaceTab === 'optimizer'
+                              ? 'bg-black/20 text-primary-foreground'
+                              : 'bg-green-500/15 text-green-400'
+                          )}
+                        >
+                          {multiIndividualSummary.marketsWithWinners}/{multiIndividualSummary.totalMarkets}
+                        </span>
+                      )}
+                    {optScope === 'multi_unified' &&
+                      multiUnifiedSummary &&
+                      !multiUnifiedSummary.cancelled && (
+                        <span
+                          className={cn(
+                            'ml-1 px-1.5 py-0.2 rounded text-[10px] font-code font-bold tabular-nums',
+                            workspaceTab === 'optimizer'
+                              ? 'bg-black/20 text-primary-foreground'
+                              : 'bg-green-500/15 text-green-400'
+                          )}
+                        >
+                          {multiUnifiedSummary.universalVerifiedCount > 0
+                            ? `${multiUnifiedSummary.universalVerifiedCount} all-win`
+                            : `${multiUnifiedSummary.results.length} partial`}
+                        </span>
+                      )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setWorkspaceTab('portfolio')}
+                    className={cn(
+                      'inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0',
+                      workspaceTab === 'portfolio'
+                        ? 'bg-primary text-primary-foreground'
+                        : 'text-muted-foreground hover:text-foreground hover:bg-white/5'
+                    )}
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                    Multi-Market Portfolio
+                    {multiLiveSlotConfigs.length > 0 && (
+                      <span
+                        className={cn(
+                          'ml-1 px-1.5 py-0.2 rounded text-[10px] font-code font-bold tabular-nums',
+                          workspaceTab === 'portfolio'
+                            ? 'bg-black/20 text-primary-foreground'
+                            : 'bg-emerald-500/15 text-emerald-400'
+                        )}
+                      >
+                        {multiLiveSlotConfigs.length}
                       </span>
                     )}
                   </button>
@@ -1400,7 +1748,13 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                 </div>
               </div>
 
-              {workspaceTab === 'optimizer' ? (
+              {workspaceTab === 'portfolio' ? (
+                <PortfolioBacktestTab
+                  makeSymbolYieldResolver={makeSymbolYieldResolver}
+                  onCloseDialog={() => onOpenChange(false)}
+                  onOpenScanner={() => setMultiScannerOpen(true)}
+                />
+              ) : workspaceTab === 'optimizer' ? (
                 <div className="space-y-4">
                   {/* Optimizer Risk Budget & Target Strategy */}
                   <div className="rounded-xl border border-white/10 bg-background/80 p-4 space-y-4">
@@ -1411,7 +1765,19 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                           Strategy Risk &amp; Parameter Optimizer
                         </h3>
                         <p className="text-xs text-muted-foreground mt-0.5 leading-relaxed">
-                          Enter your startup capital, base stake, stop loss, max consecutive losses, Reset Mode, and optional Profit Range. Every configuration steps +1 across <span className="text-foreground font-semibold">Standard Martingale</span>, <span className="text-foreground font-semibold">Auto Martingale</span>, and <span className="text-foreground font-semibold">Ratio Recovery</span> combined with Virtual Hook, Virtual Shifts, and Hunter Protocol — testing both no-reset and fresh-cycle reset at your limit, and discarding setups outside your Profit Range or risk limits.
+                          {optScope === 'single' ? (
+                            <>
+                              Optimize the currently loaded market across <span className="text-foreground font-semibold">Standard Martingale</span>, <span className="text-foreground font-semibold">Auto Martingale</span>, and <span className="text-foreground font-semibold">Ratio Recovery</span> combined with Virtual Hook, Virtual Shifts, and Hunter Protocol — discarding setups outside your Profit Range or risk limits.
+                            </>
+                          ) : optScope === 'multi_individual' ? (
+                            <>
+                              Optimize every selected downloaded market <span className="text-foreground font-semibold">individually</span> using the same risk rules, and review each market&apos;s own best-performing setup side by side.
+                            </>
+                          ) : (
+                            <>
+                              Jointly test identical settings across <span className="text-foreground font-semibold">all selected downloaded markets at once</span> to find <span className="text-emerald-400 font-semibold">one single configuration</span> that stays within risk limits and finishes profitable on every selected market.
+                            </>
+                          )}
                         </p>
                       </div>
                       <button
@@ -1423,6 +1789,185 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                         <RefreshCw className="w-3 h-3" />
                         Copy from Replay
                       </button>
+                    </div>
+
+                    {/* Optimization Scope Selector */}
+                    <div className="space-y-2.5 pt-2 border-t border-white/10">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-card border border-white/10">
+                          <button
+                            type="button"
+                            disabled={isOptimizing}
+                            onClick={() => setOptScope('single')}
+                            className={cn(
+                              'inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 disabled:opacity-50',
+                              optScope === 'single'
+                                ? 'bg-primary text-primary-foreground'
+                                : 'text-muted-foreground hover:text-foreground hover:bg-white/5'
+                            )}
+                          >
+                            <Database className="w-3.5 h-3.5" />
+                            Single Market
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isOptimizing}
+                            onClick={() => setOptScope('multi_individual')}
+                            className={cn(
+                              'inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 disabled:opacity-50',
+                              optScope === 'multi_individual'
+                                ? 'bg-primary text-primary-foreground'
+                                : 'text-muted-foreground hover:text-foreground hover:bg-white/5'
+                            )}
+                          >
+                            <Layers className="w-3.5 h-3.5" />
+                            Multi · Individual
+                            {savedBacktestPackMetas.length > 0 && (
+                              <span className="text-[10px] font-code opacity-80">
+                                ({savedBacktestPackMetas.length})
+                              </span>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isOptimizing}
+                            onClick={() => setOptScope('multi_unified')}
+                            className={cn(
+                              'inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 disabled:opacity-50',
+                              optScope === 'multi_unified'
+                                ? 'bg-emerald-500 text-black'
+                                : 'text-muted-foreground hover:text-foreground hover:bg-white/5'
+                            )}
+                          >
+                            <Globe className="w-3.5 h-3.5" />
+                            Multi · One Setting for All
+                            {savedBacktestPackMetas.length > 0 && (
+                              <span className="text-[10px] font-code opacity-80">
+                                ({savedBacktestPackMetas.length})
+                              </span>
+                            )}
+                          </button>
+                        </div>
+
+                        {optScope !== 'single' && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isOptimizing || savedBacktestPackMetas.length === 0}
+                              onClick={() =>
+                                setOptSelectedSymbols(savedBacktestPackMetas.map((m) => m.symbol))
+                              }
+                              className="px-2 py-1 text-[10px] font-semibold rounded border border-white/10 bg-card hover:bg-white/5 text-muted-foreground hover:text-foreground disabled:opacity-40"
+                            >
+                              All
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isOptimizing || optSelectedSymbols.length === 0}
+                              onClick={() => setOptSelectedSymbols([])}
+                              className="px-2 py-1 text-[10px] font-semibold rounded border border-white/10 bg-card hover:bg-white/5 text-muted-foreground hover:text-foreground disabled:opacity-40"
+                            >
+                              None
+                            </button>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              disabled={isOptimizing}
+                              onClick={() => setMultiScannerOpen(true)}
+                              className="h-7 px-2.5 text-[11px] font-semibold border-primary/40 text-primary hover:bg-primary/10"
+                            >
+                              <Download className="w-3 h-3 mr-1" />
+                              Download Markets
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+
+                      {optScope !== 'single' && (
+                        <div className="rounded-lg border border-white/10 bg-card/40 p-2.5 space-y-2">
+                          {savedBacktestPackMetas.length === 0 ? (
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                              <span>
+                                No saved market packs yet. Download markets in the Multi-Market Scanner to optimize them together.
+                              </span>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                onClick={() => setMultiScannerOpen(true)}
+                                className="h-7 px-2.5 text-[11px] font-semibold border-primary/40 text-primary hover:bg-primary/10"
+                              >
+                                <Layers className="w-3 h-3 mr-1" />
+                                Open Multi-Market Scanner
+                              </Button>
+                            </div>
+                          ) : (
+                            <>
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="font-semibold text-foreground">
+                                  Saved Markets to Optimize{' '}
+                                  <span className="font-code text-primary tabular-nums">
+                                    ({selectedValidOptSymbols.length} / {savedBacktestPackMetas.length} selected)
+                                  </span>
+                                </span>
+                                {optScope === 'multi_unified' && selectedValidOptSymbols.length === 1 && (
+                                  <span className="text-amber-400 text-[10px]">
+                                    Select 2+ markets to find a shared setting across markets
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {savedBacktestPackMetas.map((meta) => {
+                                  const checked = optSelectedSymbols.includes(meta.symbol);
+                                  const disabled = meta.tickCount < 20;
+                                  const displayName = marketNameBySymbol.get(meta.symbol) || meta.symbol;
+                                  return (
+                                    <button
+                                      key={meta.symbol}
+                                      type="button"
+                                      disabled={isOptimizing || disabled}
+                                      onClick={() =>
+                                        setOptSelectedSymbols((prev) =>
+                                          prev.includes(meta.symbol)
+                                            ? prev.filter((s) => s !== meta.symbol)
+                                            : [...prev, meta.symbol]
+                                        )
+                                      }
+                                      className={cn(
+                                        'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium transition-colors disabled:opacity-40',
+                                        checked
+                                          ? optScope === 'multi_unified'
+                                            ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                                            : 'border-primary/50 bg-primary/15 text-foreground'
+                                          : 'border-white/10 bg-background/60 text-muted-foreground hover:text-foreground hover:bg-white/5'
+                                      )}
+                                      title={`${displayName} (${meta.symbol}) — ${meta.tickCount.toLocaleString()} ticks`}
+                                    >
+                                      <CheckCircle2
+                                        className={cn(
+                                          'w-3 h-3 shrink-0',
+                                          checked
+                                            ? optScope === 'multi_unified'
+                                              ? 'text-emerald-400'
+                                              : 'text-primary'
+                                            : 'text-muted-foreground/40'
+                                        )}
+                                      />
+                                      <span className="truncate max-w-[160px]">{displayName}</span>
+                                      <span className="font-code text-[10px] opacity-70 tabular-nums">
+                                        {meta.tickCount >= 1000
+                                          ? `${(meta.tickCount / 1000).toFixed(meta.tickCount >= 10000 ? 0 : 1)}k`
+                                          : meta.tickCount}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
@@ -2185,13 +2730,39 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                         type="button"
                         variant={isOptimizing ? 'destructive' : 'default'}
                         onClick={handleRunOptimization}
-                        disabled={backtestPack.tickCount < 20}
-                        className="h-9 px-5 text-xs font-semibold whitespace-nowrap shrink-0"
+                        disabled={
+                          !isOptimizing &&
+                          (optScope === 'single'
+                            ? backtestPack.tickCount < 20
+                            : selectedValidOptSymbols.length === 0)
+                        }
+                        className={cn(
+                          'h-9 px-5 text-xs font-semibold whitespace-nowrap shrink-0',
+                          !isOptimizing &&
+                            optScope === 'multi_unified' &&
+                            'bg-emerald-500 text-black hover:bg-emerald-400'
+                        )}
                       >
                         {isOptimizing ? (
                           <>
                             <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />
-                            Cancel ({optProgress?.percent ?? 0}%)
+                            Cancel (
+                            {(optScope === 'single'
+                              ? optProgress?.percent
+                              : multiOptProgress?.percent) ?? 0}
+                            %)
+                          </>
+                        ) : optScope === 'multi_individual' ? (
+                          <>
+                            <Layers className="w-3.5 h-3.5 mr-1.5" />
+                            Optimize {selectedValidOptSymbols.length} Market
+                            {selectedValidOptSymbols.length === 1 ? '' : 's'}
+                          </>
+                        ) : optScope === 'multi_unified' ? (
+                          <>
+                            <Globe className="w-3.5 h-3.5 mr-1.5" />
+                            Find 1 Setting for {selectedValidOptSymbols.length} Market
+                            {selectedValidOptSymbols.length === 1 ? '' : 's'}
                           </>
                         ) : (
                           <>
@@ -2202,7 +2773,7 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                       </Button>
                     </div>
 
-                    {isOptimizing && optProgress && (
+                    {isOptimizing && optScope === 'single' && optProgress && (
                       <div className="pt-2 border-t border-white/10 space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-code tabular-nums">
                           <span className="text-primary font-semibold flex items-center gap-2">
@@ -2229,8 +2800,889 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                         <Progress value={optProgress.percent} className="h-1.5" />
                       </div>
                     )}
+
+                    {isOptimizing && optScope !== 'single' && multiOptProgress && (
+                      <div className="pt-2 border-t border-white/10 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-code tabular-nums">
+                          <span className="text-primary font-semibold flex items-center gap-2">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            {multiOptProgress.label}
+                          </span>
+                          <span className="text-muted-foreground font-semibold">
+                            {multiOptProgress.testedCount.toLocaleString()} /{' '}
+                            {multiOptProgress.totalCount.toLocaleString()} tested ·{' '}
+                            <span className="text-green-400">
+                              {multiOptProgress.passedCount.toLocaleString()} passed
+                            </span>
+                            {multiOptProgress.bestMetricLabel && (
+                              <span className="text-emerald-400 ml-2">
+                                · {multiOptProgress.bestMetricLabel}
+                              </span>
+                            )}
+                          </span>
+                        </div>
+                        {(multiOptProgress.currentMarket || multiOptProgress.currentCombo) && (
+                          <div className="text-[11px] font-code text-muted-foreground truncate">
+                            {multiOptProgress.currentMarket && (
+                              <span className="text-primary mr-2">
+                                [{multiOptProgress.marketIndex}/{multiOptProgress.totalMarkets}{' '}
+                                {multiOptProgress.currentMarket}]
+                              </span>
+                            )}
+                            {multiOptProgress.currentCombo && (
+                              <span className="text-foreground/90">
+                                {multiOptProgress.currentCombo}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        <Progress value={multiOptProgress.percent} className="h-1.5" />
+                      </div>
+                    )}
                   </div>
 
+                  {/* MULTI-MARKET: INDIVIDUAL PER-MARKET RESULTS */}
+                  {optScope === 'multi_individual' ? (
+                    <div className="space-y-3">
+                      {!multiIndividualSummary && !isOptimizing ? (
+                        <div className="rounded-xl border border-dashed border-white/15 bg-background/50 p-8 text-center space-y-2">
+                          <Layers className="w-8 h-8 text-primary/70 mx-auto" />
+                          <h4 className="text-sm font-bold text-foreground">
+                            Ready to Optimize Every Selected Market Separately
+                          </h4>
+                          <p className="text-xs text-muted-foreground max-w-lg mx-auto leading-relaxed">
+                            Select your downloaded markets above and click{' '}
+                            <span className="text-foreground font-semibold">
+                              Optimize {selectedValidOptSymbols.length} Market
+                              {selectedValidOptSymbols.length === 1 ? '' : 's'}
+                            </span>{' '}
+                            to find each market&apos;s own highest-return risk-safe setting.
+                          </p>
+                        </div>
+                      ) : multiIndividualSummary ? (
+                        <>
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                            <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                                Markets Optimized
+                              </span>
+                              <span className="text-sm font-code font-bold tabular-nums text-foreground">
+                                {multiIndividualSummary.totalMarkets}{' '}
+                                <span className="text-[10px] text-muted-foreground font-normal">
+                                  ({(multiIndividualSummary.durationMs / 1000).toFixed(1)}s)
+                                </span>
+                              </span>
+                            </div>
+                            <div className="rounded-lg border border-green-500/25 bg-green-500/5 px-3 py-2">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-green-400 block">
+                                Markets w/ Winners
+                              </span>
+                              <span className="text-sm font-code font-bold tabular-nums text-green-400">
+                                {multiIndividualSummary.marketsWithWinners} /{' '}
+                                {multiIndividualSummary.totalMarkets}
+                              </span>
+                            </div>
+                            <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                                Total Combos Tested
+                              </span>
+                              <span className="text-sm font-code font-bold tabular-nums text-foreground">
+                                {multiIndividualSummary.entries
+                                  .reduce((acc, e) => acc + e.summary.stats.tested, 0)
+                                  .toLocaleString()}
+                              </span>
+                            </div>
+                            <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                                Best Single-Market PnL
+                              </span>
+                              <span className="text-sm font-code font-bold tabular-nums text-primary">
+                                {(() => {
+                                  const best = multiIndividualSummary.entries.reduce<number | null>(
+                                    (max, e) => {
+                                      const top = e.summary.results[0]?.netPnl;
+                                      if (top === undefined) return max;
+                                      return max === null || top > max ? top : max;
+                                    },
+                                    null
+                                  );
+                                  return best !== null ? `+$${best.toFixed(2)}` : '—';
+                                })()}
+                              </span>
+                            </div>
+                          </div>
+
+                          {multiIndividualSummary.marketsWithWinners > 0 && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/25 bg-emerald-500/5 px-3.5 py-2.5">
+                              <span className="text-xs font-semibold text-emerald-200">
+                                {multiIndividualSummary.marketsWithWinners} setups ready
+                              </span>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => {
+                                    const winningItems = multiIndividualSummary.entries
+                                      .filter((e) => e.summary.results.length > 0)
+                                      .map((e) => ({
+                                        symbol: e.symbol,
+                                        marketName: e.marketName,
+                                        config: e.summary.results[0].config,
+                                        sourceLabel: `Ind #1 · +$${e.summary.results[0].netPnl.toFixed(2)}`,
+                                        autoStart: false,
+                                      }));
+                                    addMultiLiveSlots(winningItems, { replaceExisting: true, openDesk: false });
+                                    setWorkspaceTab('portfolio');
+                                  }}
+                                  className="h-7 px-3 text-[11px] font-semibold border-primary/40 text-primary hover:bg-primary/10"
+                                >
+                                  <Layers className="w-3 h-3 mr-1" />
+                                  Portfolio BT ({multiIndividualSummary.marketsWithWinners})
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  onClick={() => {
+                                    const winningItems = multiIndividualSummary.entries
+                                      .filter((e) => e.summary.results.length > 0)
+                                      .map((e) => ({
+                                        symbol: e.symbol,
+                                        marketName: e.marketName,
+                                        config: e.summary.results[0].config,
+                                        sourceLabel: `Ind #1 · +$${e.summary.results[0].netPnl.toFixed(2)}`,
+                                        autoStart: true,
+                                      }));
+                                    addMultiLiveSlots(winningItems, { replaceExisting: true, openDesk: true });
+                                    onOpenChange(false);
+                                  }}
+                                  className="h-7 px-3 text-[11px] font-semibold bg-emerald-500 text-black hover:bg-emerald-400"
+                                >
+                                  <Rocket className="w-3 h-3 mr-1" />
+                                  Deploy All ({multiIndividualSummary.marketsWithWinners}) Live
+                                </Button>
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="space-y-3">
+                            {multiIndividualSummary.entries.map((entry) => {
+                              const top = entry.summary.results[0];
+                              const extras = entry.summary.results.slice(1);
+                              const isExpanded = Boolean(expandedIndividualMarket[entry.symbol]);
+                              return (
+                                <div
+                                  key={entry.symbol}
+                                  className={cn(
+                                    'rounded-xl border p-4 space-y-3',
+                                    top
+                                      ? 'border-primary/35 bg-background/85'
+                                      : 'border-white/10 bg-background/60'
+                                  )}
+                                >
+                                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2">
+                                    <div className="space-y-1">
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="text-sm font-bold text-foreground">
+                                          {entry.marketName}
+                                        </span>
+                                        <span className="text-[10px] font-code px-1.5 py-0.5 rounded bg-white/10 text-muted-foreground">
+                                          {entry.symbol}
+                                        </span>
+                                        <span className="text-[10px] font-code text-muted-foreground">
+                                          {entry.tickCount.toLocaleString()} ticks ·{' '}
+                                          {entry.summary.stats.tested.toLocaleString()} tested
+                                        </span>
+                                        {top ? (
+                                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-green-500/30 bg-green-500/10 text-[10px] font-semibold text-green-400">
+                                            <ShieldCheck className="w-3 h-3" />
+                                            {entry.summary.results.length} verified
+                                          </span>
+                                        ) : (
+                                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-500/30 bg-amber-500/10 text-[10px] font-semibold text-amber-400">
+                                            No passing setup
+                                          </span>
+                                        )}
+                                      </div>
+                                      {top && (
+                                        <div className="text-xs font-code font-bold text-foreground">
+                                          #1: {top.summary}
+                                        </div>
+                                      )}
+                                    </div>
+
+                                    {top && (
+                                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          onClick={() =>
+                                            handleApplyMultiMarketResult(
+                                              entry.symbol,
+                                              top.config,
+                                              top.verifiedState,
+                                              'view_trades'
+                                            )
+                                          }
+                                          className="h-7 px-3 text-[11px] font-semibold whitespace-nowrap"
+                                        >
+                                          <CheckCircle2 className="w-3 h-3 mr-1" />
+                                          Open in Replay
+                                        </Button>
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          variant="outline"
+                                            onClick={() => {
+                                              addMultiLiveSlots(
+                                                [
+                                                  {
+                                                    symbol: entry.symbol,
+                                                    marketName: entry.marketName,
+                                                    config: top.config,
+                                                    sourceLabel: `Ind #1 · +$${top.netPnl.toFixed(2)}`,
+                                                    autoStart: true,
+                                                  },
+                                                ],
+                                                { openDesk: true }
+                                              );
+                                              onOpenChange(false);
+                                            }}
+                                          className="h-7 px-2.5 text-[11px] font-semibold border-primary/40 text-primary hover:bg-primary/10 whitespace-nowrap"
+                                        >
+                                          <Rocket className="w-3 h-3 mr-1" />
+                                          Deploy Live
+                                        </Button>
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          variant="outline"
+                                          onClick={() =>
+                                            handleApplyOptimizedToLive(top, entry.symbol)
+                                          }
+                                          className={cn(
+                                            'h-7 px-3 text-[11px] font-semibold whitespace-nowrap',
+                                            appliedLiveTag ===
+                                              `multi-ind-${entry.symbol}-${top.rank}-${top.summary}`
+                                              ? 'border-green-500/60 bg-green-500/20 text-green-300'
+                                              : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                                          )}
+                                        >
+                                          <ShieldCheck className="w-3 h-3 mr-1" />
+                                          {appliedLiveTag ===
+                                          `multi-ind-${entry.symbol}-${top.rank}-${top.summary}`
+                                            ? 'Applied'
+                                            : 'Apply to Live'}
+                                        </Button>
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  {top && (
+                                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-2 border-t border-white/10">
+                                      <div className="rounded-lg bg-card/60 border border-white/5 px-2.5 py-1.5">
+                                        <span className="text-[10px] uppercase text-muted-foreground block">
+                                          Best PnL
+                                        </span>
+                                        <span className="text-xs font-code font-bold tabular-nums text-green-400">
+                                          +${top.netPnl.toFixed(2)}
+                                        </span>
+                                      </div>
+                                      <div className="rounded-lg bg-card/60 border border-white/5 px-2.5 py-1.5">
+                                        <span className="text-[10px] uppercase text-muted-foreground block">
+                                          Won / Lost
+                                        </span>
+                                        <span className="text-xs font-code font-bold tabular-nums text-foreground">
+                                          <span className="text-green-400">{top.wins}</span>/
+                                          <span className="text-red-400">{top.losses}</span>{' '}
+                                          <span className="text-[10px] text-muted-foreground">
+                                            ({top.winRate.toFixed(1)}%)
+                                          </span>
+                                        </span>
+                                      </div>
+                                      <div className="rounded-lg bg-card/60 border border-white/5 px-2.5 py-1.5">
+                                        <span className="text-[10px] uppercase text-muted-foreground block">
+                                          Max Stake
+                                        </span>
+                                        <span className="text-xs font-code font-bold tabular-nums text-amber-400">
+                                          ${top.maxStake.toFixed(2)}
+                                        </span>
+                                      </div>
+                                      <div className="rounded-lg bg-card/60 border border-white/5 px-2.5 py-1.5">
+                                        <span className="text-[10px] uppercase text-muted-foreground block">
+                                          Max Consec.
+                                        </span>
+                                        <span className="text-xs font-code font-bold tabular-nums text-red-400">
+                                          {top.maxConsecutiveLosses}
+                                        </span>
+                                      </div>
+                                      <div className="rounded-lg bg-card/60 border border-white/5 px-2.5 py-1.5">
+                                        <span className="text-[10px] uppercase text-muted-foreground block">
+                                          Resets
+                                        </span>
+                                        <span className="text-xs font-code font-bold tabular-nums text-foreground">
+                                          {top.resetCount > 0 ? `${top.resetCount}x` : '0'}
+                                        </span>
+                                      </div>
+                                      <div className="rounded-lg bg-card/60 border border-white/5 px-2.5 py-1.5">
+                                        <span className="text-[10px] uppercase text-muted-foreground block">
+                                          Max DD
+                                        </span>
+                                        <span className="text-xs font-code font-bold tabular-nums text-foreground">
+                                          ${top.maxDrawdown.toFixed(2)}
+                                        </span>
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  {extras.length > 0 && (
+                                    <div className="pt-1">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setExpandedIndividualMarket((prev) => ({
+                                            ...prev,
+                                            [entry.symbol]: !prev[entry.symbol],
+                                          }))
+                                        }
+                                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary hover:underline"
+                                      >
+                                        {isExpanded ? (
+                                          <ChevronUp className="w-3.5 h-3.5" />
+                                        ) : (
+                                          <ChevronDown className="w-3.5 h-3.5" />
+                                        )}
+                                        {isExpanded
+                                          ? 'Hide Runner-Up Settings'
+                                          : `View #2–#${entry.summary.results.length} Settings (${extras.length} more)`}
+                                      </button>
+                                      {isExpanded && (
+                                        <div className="mt-2 rounded-lg border border-white/10 overflow-x-auto">
+                                          <Table>
+                                            <TableHeader>
+                                              <TableRow className="border-white/10 hover:bg-transparent">
+                                                <TableHead className="text-[10px] h-8">Rank</TableHead>
+                                                <TableHead className="text-[10px] h-8">Setup</TableHead>
+                                                <TableHead className="text-[10px] h-8 text-right">PnL</TableHead>
+                                                <TableHead className="text-[10px] h-8 text-right">W/L</TableHead>
+                                                <TableHead className="text-[10px] h-8 text-right">Stake</TableHead>
+                                                <TableHead className="text-[10px] h-8 text-right">DD</TableHead>
+                                                <TableHead className="text-[10px] h-8 text-right">Actions</TableHead>
+                                              </TableRow>
+                                            </TableHeader>
+                                            <TableBody>
+                                              {extras.map((ex) => (
+                                                <TableRow
+                                                  key={`${entry.symbol}-${ex.rank}-${ex.summary}`}
+                                                  className="border-white/5"
+                                                >
+                                                  <TableCell className="text-[11px] font-code py-1.5">
+                                                    #{ex.rank}
+                                                  </TableCell>
+                                                  <TableCell className="text-[11px] font-code py-1.5 max-w-[300px] truncate">
+                                                    {ex.summary}
+                                                  </TableCell>
+                                                  <TableCell className="text-[11px] font-code text-right text-green-400 py-1.5">
+                                                    +${ex.netPnl.toFixed(2)}
+                                                  </TableCell>
+                                                  <TableCell className="text-[11px] font-code text-right py-1.5">
+                                                    {ex.wins}/{ex.losses} ({ex.winRate.toFixed(0)}%)
+                                                  </TableCell>
+                                                  <TableCell className="text-[11px] font-code text-right text-amber-400 py-1.5">
+                                                    ${ex.maxStake.toFixed(2)}
+                                                  </TableCell>
+                                                  <TableCell className="text-[11px] font-code text-right py-1.5">
+                                                    ${ex.maxDrawdown.toFixed(2)}
+                                                  </TableCell>
+                                                  <TableCell className="text-right py-1.5">
+                                                    <div className="inline-flex items-center gap-1">
+                                                      <Button
+                                                        type="button"
+                                                        size="sm"
+                                                        variant="outline"
+                                                        onClick={() =>
+                                                          handleApplyMultiMarketResult(
+                                                            entry.symbol,
+                                                            ex.config,
+                                                            ex.verifiedState,
+                                                            'view_trades'
+                                                          )
+                                                        }
+                                                        className="h-6 px-2 text-[10px]"
+                                                      >
+                                                        Replay
+                                                      </Button>
+                                                      <Button
+                                                        type="button"
+                                                        size="sm"
+                                                        variant="outline"
+                                                        onClick={() =>
+                                                          handleApplyOptimizedToLive(ex, entry.symbol)
+                                                        }
+                                                        className="h-6 px-2 text-[10px] border-emerald-500/40 text-emerald-300"
+                                                      >
+                                                        Live
+                                                      </Button>
+                                                    </div>
+                                                  </TableCell>
+                                                </TableRow>
+                                              ))}
+                                            </TableBody>
+                                          </Table>
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </>
+                      ) : null}
+                    </div>
+                  ) : optScope === 'multi_unified' ? (
+                    /* MULTI-MARKET: ONE UNIFIED SETTING FOR ALL MARKETS */
+                    <div className="space-y-3">
+                      {!multiUnifiedSummary && !isOptimizing ? (
+                        <div className="rounded-xl border border-dashed border-emerald-500/25 bg-emerald-500/5 p-8 text-center space-y-2">
+                          <Globe className="w-8 h-8 text-emerald-400/80 mx-auto" />
+                          <h4 className="text-sm font-bold text-foreground">
+                            Find One Setting Profitable Across All Selected Markets
+                          </h4>
+                          <p className="text-xs text-muted-foreground max-w-lg mx-auto leading-relaxed">
+                            Click{' '}
+                            <span className="text-foreground font-semibold">
+                              Find 1 Setting for {selectedValidOptSymbols.length} Market
+                              {selectedValidOptSymbols.length === 1 ? '' : 's'}
+                            </span>{' '}
+                            to jointly optimize all chosen markets and surface a single configuration verified profitable and within risk limits on every market.
+                          </p>
+                        </div>
+                      ) : multiUnifiedSummary ? (
+                        <>
+                          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                            <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                                Markets Tested
+                              </span>
+                              <span className="text-sm font-code font-bold tabular-nums text-foreground">
+                                {multiUnifiedSummary.totalMarkets}{' '}
+                                <span className="text-[10px] text-muted-foreground font-normal">
+                                  ({(multiUnifiedSummary.durationMs / 1000).toFixed(1)}s)
+                                </span>
+                              </span>
+                            </div>
+                            <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                                Combos Tested
+                              </span>
+                              <span className="text-sm font-code font-bold tabular-nums text-foreground">
+                                {multiUnifiedSummary.combosTested.toLocaleString()}
+                              </span>
+                            </div>
+                            <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-400 block">
+                                All-Market Winners
+                              </span>
+                              <span className="text-sm font-code font-bold tabular-nums text-emerald-400">
+                                {multiUnifiedSummary.universalVerifiedCount}{' '}
+                                <span className="text-[10px] font-normal text-muted-foreground">
+                                  ({multiUnifiedSummary.totalMarkets}/{multiUnifiedSummary.totalMarkets})
+                                </span>
+                              </span>
+                            </div>
+                            <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                                Best Combined PnL
+                              </span>
+                              <span
+                                className={cn(
+                                  'text-sm font-code font-bold tabular-nums',
+                                  (multiUnifiedSummary.results[0]?.combinedNetPnl ?? 0) >= 0
+                                    ? 'text-green-400'
+                                    : 'text-red-400'
+                                )}
+                              >
+                                {multiUnifiedSummary.results[0]
+                                  ? `${multiUnifiedSummary.results[0].combinedNetPnl >= 0 ? '+' : ''}$${multiUnifiedSummary.results[0].combinedNetPnl.toFixed(2)}`
+                                  : '—'}
+                              </span>
+                            </div>
+                            <div className="rounded-lg border border-white/10 bg-background/80 px-3 py-2">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground block">
+                                Best Worst-Market PnL
+                              </span>
+                              <span
+                                className={cn(
+                                  'text-sm font-code font-bold tabular-nums',
+                                  (multiUnifiedSummary.results[0]?.minMarketNetPnl ?? -1) > 0
+                                    ? 'text-emerald-400'
+                                    : 'text-amber-400'
+                                )}
+                              >
+                                {multiUnifiedSummary.results[0]
+                                  ? `${multiUnifiedSummary.results[0].minMarketNetPnl >= 0 ? '+' : ''}$${multiUnifiedSummary.results[0].minMarketNetPnl.toFixed(2)}`
+                                  : '—'}
+                              </span>
+                            </div>
+                          </div>
+
+                          {multiUnifiedSummary.universalVerifiedCount === 0 &&
+                            multiUnifiedSummary.results.length > 0 && (
+                              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 flex items-start gap-2 text-xs text-amber-200">
+                                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                                <span>
+                                  No single setting passed risk limits and stayed profitable on all{' '}
+                                  {multiUnifiedSummary.totalMarkets} markets simultaneously. Showing the strongest partial matches below — labeled clearly with how many markets passed. Try widening Profit Range, adjusting Max Consec./SL, enabling Reset Mode, or switching strategy.
+                                </span>
+                              </div>
+                            )}
+
+                          {multiUnifiedSummary.results.length === 0 ? (
+                            <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-6 text-center space-y-2">
+                              <AlertTriangle className="w-8 h-8 text-amber-400 mx-auto" />
+                              <h4 className="text-sm font-bold text-foreground">
+                                No Matching Shared Setting Found
+                              </h4>
+                              <p className="text-xs text-muted-foreground max-w-lg mx-auto">
+                                None of the tested configurations survived the risk rules across your selected markets. Try relaxing Max Consecutive/Stake, Stop Loss, or Profit Range, or run <span className="text-foreground font-semibold">Multi · Individual</span> to see each market&apos;s best standalone setup.
+                              </p>
+                            </div>
+                          ) : (
+                            <div className="space-y-3">
+                              {multiUnifiedSummary.results.map((cand) => {
+                                const isUniversal =
+                                  cand.allMarketsSafe && cand.allMarketsProfitable;
+                                const isTop = cand.rank === 1;
+                                const tagKey = `multi-uni-${cand.rank}-${cand.summary}`;
+                                return (
+                                  <div
+                                    key={`${cand.rank}-${cand.summary}`}
+                                    className={cn(
+                                      'rounded-xl border p-4 space-y-3',
+                                      isUniversal && isTop
+                                        ? 'border-emerald-500/50 bg-emerald-500/5'
+                                        : isTop
+                                        ? 'border-primary/40 bg-primary/5'
+                                        : 'border-white/10 bg-background/85'
+                                    )}
+                                  >
+                                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                                      <div className="space-y-1">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                          <span
+                                            className={cn(
+                                              'inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-code font-bold uppercase',
+                                              isUniversal && isTop
+                                                ? 'bg-emerald-500 text-black'
+                                                : isTop
+                                                ? 'bg-primary text-primary-foreground'
+                                                : 'bg-white/10 text-foreground'
+                                            )}
+                                          >
+                                            {isTop && <Trophy className="w-3 h-3" />}
+                                            Rank #{cand.rank}
+                                          </span>
+
+                                          <span
+                                            className={cn(
+                                              'inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-semibold',
+                                              cand.recoveryMode === 'standard'
+                                                ? 'border-blue-500/30 bg-blue-500/10 text-blue-400'
+                                                : cand.recoveryMode === 'auto_martingale'
+                                                ? 'border-purple-500/30 bg-purple-500/10 text-purple-400'
+                                                : 'border-amber-500/30 bg-amber-500/10 text-amber-400'
+                                            )}
+                                          >
+                                            {cand.recoveryMode === 'standard'
+                                              ? 'Standard MTG'
+                                              : cand.recoveryMode === 'auto_martingale'
+                                              ? 'Auto MTG'
+                                              : 'Ratio Recovery'}
+                                          </span>
+
+                                          {isUniversal ? (
+                                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 text-[10px] font-bold text-emerald-300">
+                                              <ShieldCheck className="w-3 h-3" />
+                                              All {cand.totalMarkets}/{cand.totalMarkets} Profitable &amp; Safe
+                                            </span>
+                                          ) : (
+                                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-500/40 bg-amber-500/15 text-[10px] font-semibold text-amber-300">
+                                              Partial: {cand.profitableMarketsCount}/{cand.totalMarkets} Profitable ·{' '}
+                                              {cand.safeMarketsCount}/{cand.totalMarkets} Safe
+                                            </span>
+                                          )}
+                                        </div>
+
+                                        <div className="text-sm font-code font-bold text-foreground">
+                                          {cand.summary}
+                                        </div>
+                                      </div>
+
+                                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          onClick={() => {
+                                            const first = cand.perMarket[0];
+                                            if (first) {
+                                              handleApplyMultiMarketResult(
+                                                first.symbol,
+                                                cand.config,
+                                                first.verifiedState,
+                                                'view_trades'
+                                              );
+                                            }
+                                          }}
+                                          className="h-8 px-3 text-xs font-semibold whitespace-nowrap"
+                                        >
+                                          <CheckCircle2 className="w-3.5 h-3.5 mr-1" />
+                                          Replay {cand.perMarket[0]?.symbol ?? 'Market'}
+                                        </Button>
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          variant="outline"
+                                          onClick={() => {
+                                            const items = cand.perMarket.map((pm) => ({
+                                              symbol: pm.symbol,
+                                              marketName: pm.marketName,
+                                              config: cand.config,
+                                              sourceLabel: `Unified #${cand.rank} · ${cand.profitableMarketsCount}/${cand.totalMarkets}`,
+                                              autoStart: false,
+                                            }));
+                                            addMultiLiveSlots(items, { replaceExisting: true, openDesk: false });
+                                            setWorkspaceTab('portfolio');
+                                          }}
+                                          className="h-8 px-3 text-xs font-semibold border-primary/40 text-primary hover:bg-primary/10 whitespace-nowrap"
+                                        >
+                                          <Layers className="w-3.5 h-3.5 mr-1" />
+                                          Portfolio BT
+                                        </Button>
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          onClick={() => {
+                                            const items = cand.perMarket.map((pm) => ({
+                                              symbol: pm.symbol,
+                                              marketName: pm.marketName,
+                                              config: cand.config,
+                                              sourceLabel: `Unified #${cand.rank} · ${cand.profitableMarketsCount}/${cand.totalMarkets}`,
+                                              autoStart: true,
+                                            }));
+                                            addMultiLiveSlots(items, { replaceExisting: true, openDesk: true });
+                                            onOpenChange(false);
+                                          }}
+                                          className="h-8 px-3 text-xs font-semibold bg-emerald-500 text-black hover:bg-emerald-400 whitespace-nowrap"
+                                        >
+                                          <Rocket className="w-3.5 h-3.5 mr-1" />
+                                          Deploy All ({cand.perMarket.length}) Live
+                                        </Button>
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          variant="outline"
+                                          onClick={() => handleApplyUnifiedToLive(cand)}
+                                          className={cn(
+                                            'h-8 px-3 text-xs font-semibold whitespace-nowrap',
+                                            appliedLiveTag === tagKey
+                                              ? 'border-green-500/60 bg-green-500/20 text-green-300'
+                                              : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                                          )}
+                                        >
+                                          <ShieldCheck className="w-3.5 h-3.5 mr-1" />
+                                          {appliedLiveTag === tagKey
+                                            ? 'Applied to Live'
+                                            : 'Single Live'}
+                                        </Button>
+                                      </div>
+                                    </div>
+
+                                    <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 pt-2 border-t border-white/10">
+                                      <div className="rounded-lg bg-card/60 border border-white/5 px-2.5 py-1.5">
+                                        <span className="text-[10px] uppercase text-muted-foreground block">
+                                          Combined PnL
+                                        </span>
+                                        <span
+                                          className={cn(
+                                            'text-xs font-code font-bold tabular-nums',
+                                            cand.combinedNetPnl >= 0
+                                              ? 'text-green-400'
+                                              : 'text-red-400'
+                                          )}
+                                        >
+                                          {cand.combinedNetPnl >= 0 ? '+' : ''}$
+                                          {cand.combinedNetPnl.toFixed(2)}
+                                        </span>
+                                      </div>
+                                      <div className="rounded-lg bg-card/60 border border-white/5 px-2.5 py-1.5">
+                                        <span className="text-[10px] uppercase text-muted-foreground block">
+                                          Worst Market
+                                        </span>
+                                        <span
+                                          className={cn(
+                                            'text-xs font-code font-bold tabular-nums',
+                                            cand.minMarketNetPnl > 0
+                                              ? 'text-emerald-400'
+                                              : 'text-red-400'
+                                          )}
+                                        >
+                                          {cand.minMarketNetPnl >= 0 ? '+' : ''}$
+                                          {cand.minMarketNetPnl.toFixed(2)}
+                                        </span>
+                                      </div>
+                                      <div className="rounded-lg bg-card/60 border border-white/5 px-2.5 py-1.5">
+                                        <span className="text-[10px] uppercase text-muted-foreground block">
+                                          Avg Win Rate
+                                        </span>
+                                        <span className="text-xs font-code font-bold tabular-nums text-foreground">
+                                          {cand.avgWinRate.toFixed(1)}%{' '}
+                                          <span className="text-[10px] text-muted-foreground">
+                                            ({cand.totalWins}/{cand.totalLosses})
+                                          </span>
+                                        </span>
+                                      </div>
+                                      <div className="rounded-lg bg-card/60 border border-white/5 px-2.5 py-1.5">
+                                        <span className="text-[10px] uppercase text-muted-foreground block">
+                                          Worst Stake
+                                        </span>
+                                        <span className="text-xs font-code font-bold tabular-nums text-amber-400">
+                                          ${cand.worstMaxStake.toFixed(2)}
+                                        </span>
+                                      </div>
+                                      <div className="rounded-lg bg-card/60 border border-white/5 px-2.5 py-1.5">
+                                        <span className="text-[10px] uppercase text-muted-foreground block">
+                                          Worst Consec.
+                                        </span>
+                                        <span className="text-xs font-code font-bold tabular-nums text-red-400">
+                                          {cand.worstConsecutiveLosses}
+                                        </span>
+                                      </div>
+                                      <div className="rounded-lg bg-card/60 border border-white/5 px-2.5 py-1.5">
+                                        <span className="text-[10px] uppercase text-muted-foreground block">
+                                          Worst DD
+                                        </span>
+                                        <span className="text-xs font-code font-bold tabular-nums text-foreground">
+                                          ${cand.worstDrawdown.toFixed(2)}
+                                        </span>
+                                      </div>
+                                      <div className="rounded-lg bg-card/60 border border-white/5 px-2.5 py-1.5">
+                                        <span className="text-[10px] uppercase text-muted-foreground block">
+                                          Safe Markets
+                                        </span>
+                                        <span
+                                          className={cn(
+                                            'text-xs font-code font-bold tabular-nums',
+                                            cand.allMarketsSafe
+                                              ? 'text-emerald-400'
+                                              : 'text-amber-400'
+                                          )}
+                                        >
+                                          {cand.safeMarketsCount}/{cand.totalMarkets}
+                                        </span>
+                                      </div>
+                                    </div>
+
+                                    {/* Per-market verification breakdown */}
+                                    <div className="rounded-lg border border-white/10 overflow-x-auto">
+                                      <Table>
+                                        <TableHeader>
+                                          <TableRow className="border-white/10 hover:bg-transparent">
+                                            <TableHead className="text-[10px] h-8">Market</TableHead>
+                                            <TableHead className="text-[10px] h-8 text-right">Net PnL</TableHead>
+                                            <TableHead className="text-[10px] h-8 text-right">W/L</TableHead>
+                                            <TableHead className="text-[10px] h-8 text-right">Win %</TableHead>
+                                            <TableHead className="text-[10px] h-8 text-right">Max Stake</TableHead>
+                                            <TableHead className="text-[10px] h-8 text-right">Max Consec.</TableHead>
+                                            <TableHead className="text-[10px] h-8 text-right">Max DD</TableHead>
+                                            <TableHead className="text-[10px] h-8 text-right">Resets</TableHead>
+                                            <TableHead className="text-[10px] h-8">Status</TableHead>
+                                            <TableHead className="text-[10px] h-8 text-right">Action</TableHead>
+                                          </TableRow>
+                                        </TableHeader>
+                                        <TableBody>
+                                          {cand.perMarket.map((pm) => (
+                                            <TableRow key={pm.symbol} className="border-white/5">
+                                              <TableCell className="text-[11px] py-1.5 font-medium">
+                                                <span>{pm.marketName}</span>{' '}
+                                                <span className="text-[10px] font-code text-muted-foreground">
+                                                  ({pm.symbol})
+                                                </span>
+                                              </TableCell>
+                                              <TableCell
+                                                className={cn(
+                                                  'text-[11px] font-code font-bold text-right py-1.5 tabular-nums',
+                                                  pm.netPnl > 0 ? 'text-green-400' : 'text-red-400'
+                                                )}
+                                              >
+                                                {pm.netPnl >= 0 ? '+' : ''}${pm.netPnl.toFixed(2)}
+                                              </TableCell>
+                                              <TableCell className="text-[11px] font-code text-right py-1.5 tabular-nums">
+                                                {pm.wins}/{pm.losses}
+                                              </TableCell>
+                                              <TableCell className="text-[11px] font-code text-right py-1.5 tabular-nums">
+                                                {pm.winRate.toFixed(1)}%
+                                              </TableCell>
+                                              <TableCell className="text-[11px] font-code text-right text-amber-400 py-1.5 tabular-nums">
+                                                ${pm.maxStake.toFixed(2)}
+                                              </TableCell>
+                                              <TableCell className="text-[11px] font-code text-right text-red-400 py-1.5 tabular-nums">
+                                                {pm.maxConsecutiveLosses}
+                                              </TableCell>
+                                              <TableCell className="text-[11px] font-code text-right py-1.5 tabular-nums">
+                                                ${pm.maxDrawdown.toFixed(2)}
+                                              </TableCell>
+                                              <TableCell className="text-[11px] font-code text-right py-1.5 tabular-nums">
+                                                {pm.resetCount > 0 ? `${pm.resetCount}x` : '0'}
+                                              </TableCell>
+                                              <TableCell className="py-1.5">
+                                                {pm.passedAllRules && pm.profitable ? (
+                                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px] font-semibold">
+                                                    Pass
+                                                  </span>
+                                                ) : pm.profitable ? (
+                                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[10px] font-semibold">
+                                                    Rule Hit
+                                                  </span>
+                                                ) : (
+                                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-red-500/15 text-red-300 text-[10px] font-semibold">
+                                                    Loss
+                                                  </span>
+                                                )}
+                                              </TableCell>
+                                              <TableCell className="text-right py-1.5">
+                                                <Button
+                                                  type="button"
+                                                  size="sm"
+                                                  variant="outline"
+                                                  onClick={() =>
+                                                    handleApplyMultiMarketResult(
+                                                      pm.symbol,
+                                                      cand.config,
+                                                      pm.verifiedState,
+                                                      'view_trades'
+                                                    )
+                                                  }
+                                                  className="h-6 px-2 text-[10px]"
+                                                >
+                                                  Replay
+                                                </Button>
+                                              </TableCell>
+                                            </TableRow>
+                                          ))}
+                                        </TableBody>
+                                      </Table>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </>
+                      ) : null}
+                    </div>
+                  ) : (
+                  <>
                   {/* Rejection & Per-Recovery-Mode Summary */}
                   {optSummary && (
                     <div className="space-y-2.5">
@@ -2502,6 +3954,33 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                                   type="button"
                                   size="sm"
                                   variant="outline"
+                                  onClick={() => {
+                                    addMultiLiveSlots(
+                                      [
+                                        {
+                                          symbol: backtestPack.symbol,
+                                          marketName:
+                                            marketNameBySymbol.get(backtestPack.symbol) ||
+                                            backtestPack.symbol,
+                                          config: res.config,
+                                          sourceLabel: `Opt #${res.rank} · +$${res.netPnl.toFixed(2)}`,
+                                          autoStart: true,
+                                        },
+                                      ],
+                                      { openDesk: true }
+                                    );
+                                    onOpenChange(false);
+                                  }}
+                                  title="Add and start this market & setup live in Multi-Market Desk"
+                                  className="h-8 px-3 text-xs font-semibold border-primary/40 text-primary hover:bg-primary/10 whitespace-nowrap shrink-0"
+                                >
+                                  <Rocket className="w-3.5 h-3.5 mr-1" />
+                                  Deploy Live
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
                                   onClick={() => handleApplyOptimizedToLive(res)}
                                   title="Send this setup directly to Live Market without changing your Backtest settings"
                                   className={cn(
@@ -2631,6 +4110,8 @@ export function BacktestPackPanel({ open, onOpenChange }: BacktestPackPanelProps
                       })}
                     </div>
                   ) : null}
+                  </>
+                  )}
                 </div>
               ) : (
                 <>

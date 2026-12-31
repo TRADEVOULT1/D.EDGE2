@@ -1,8 +1,9 @@
 
 "use client";
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useDeriv } from '@/components/deriv-provider';
+import { useMultiMarketLive } from '@/components/multi-market-live-provider';
 import { 
   Table, 
   TableBody, 
@@ -15,7 +16,11 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { 
+  BarChart3,
+  ChevronDown,
+  ChevronUp,
   History, 
+  RefreshCw,
   Timer,
   Trash2
 } from 'lucide-react';
@@ -26,8 +31,12 @@ interface TradeHistoryProps {
 }
 
 export function TradeHistory({ className }: TradeHistoryProps) {
-  const { history, clearHistory, tradeTimer, isTradingActive } = useDeriv();
+  const { history, clearHistory, tradeTimer, isTradingActive, markets } = useDeriv();
+  const { combinedTrades, clearCombinedTrades } = useMultiMarketLive();
   const [now, setNow] = useState<number>(() => Date.now());
+  const [showPnlByMarket, setShowPnlByMarket] = useState(false);
+  const [isScanningPnl, setIsScanningPnl] = useState(false);
+  const [scanTick, setScanTick] = useState(0);
 
   useEffect(() => {
     if (tradeTimer.startedAt === null) return;
@@ -48,7 +57,103 @@ export function TradeHistory({ className }: TradeHistoryProps) {
     return [hours, minutes, seconds].map((n) => String(n).padStart(2, '0')).join(':');
   };
 
-  const realHistory = (history || []).filter(t => t && !t.is_virtual_trade && t.status !== 'nil');
+  // Merge single-market Audit Stream with Multi-Market live trades into one unified chronological history
+  const unifiedHistory = useMemo(() => {
+    const singleItems = (history || []).filter(Boolean);
+    if (!combinedTrades || combinedTrades.length === 0) return singleItems;
+    const mappedMulti = combinedTrades.map((mt) => ({
+      id: `mm-${mt.id}`,
+      symbol: mt.symbol,
+      type: mt.type,
+      contract_type: `DIGIT${mt.type.toUpperCase()}`,
+      entry_tick: mt.entryDigit,
+      exit_tick: mt.exitDigit,
+      profit: mt.profit,
+      stake: mt.stake,
+      status: mt.status,
+      timestamp: mt.timestamp,
+      entry_epoch: mt.entryEpoch,
+      barrier: mt.barrier,
+      martingale_level: mt.martingaleLevel,
+      is_virtual_trade: mt.isVirtual,
+      contract_id: mt.contractId,
+      payoutRatioUsed: mt.payoutRatioUsed,
+    }));
+    return [...mappedMulti, ...singleItems].sort((a, b) => {
+      const ta = (a.timestamp || a.entry_epoch * 1000 || 0);
+      const tb = (b.timestamp || b.entry_epoch * 1000 || 0);
+      return tb - ta;
+    });
+  }, [history, combinedTrades]);
+
+  const marketNameBySymbol = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of markets || []) {
+      map.set(m.symbol, m.display_name || m.symbol);
+    }
+    for (const mt of combinedTrades || []) {
+      if (mt.symbol && mt.marketName && !map.has(mt.symbol)) {
+        map.set(mt.symbol, mt.marketName);
+      }
+    }
+    return map;
+  }, [markets, combinedTrades]);
+
+  const marketSummaries = useMemo(() => {
+    // Re-evaluates cleanly whenever unifiedHistory changes or user clicks refresh/scan
+    void scanTick;
+    const map = new Map<
+      string,
+      { symbol: string; name: string; net: number; wins: number; losses: number; count: number }
+    >();
+    for (const t of unifiedHistory) {
+      if (!t || t.is_virtual_trade || t.status === 'nil') continue;
+      if (!t.symbol) continue;
+      const existing = map.get(t.symbol) || {
+        symbol: t.symbol,
+        name: marketNameBySymbol.get(t.symbol) || t.symbol,
+        net: 0,
+        wins: 0,
+        losses: 0,
+        count: 0,
+      };
+      if (t.status === 'won') {
+        existing.net += Number(t.profit) || 0;
+        existing.wins += 1;
+        existing.count += 1;
+      } else if (t.status === 'lost') {
+        existing.net += Number(t.profit) || 0;
+        existing.losses += 1;
+        existing.count += 1;
+      }
+      map.set(t.symbol, existing);
+    }
+    return Array.from(map.values()).sort((a, b) => b.net - a.net);
+  }, [unifiedHistory, marketNameBySymbol, scanTick]);
+
+  const triggerPnlScan = () => {
+    setIsScanningPnl(true);
+    setScanTick((n) => n + 1);
+    window.setTimeout(() => setIsScanningPnl(false), 350);
+  };
+
+  const handleTogglePnlDropdown = () => {
+    const next = !showPnlByMarket;
+    setShowPnlByMarket(next);
+    if (next) {
+      triggerPnlScan();
+    }
+  };
+
+  const handleClearAll = () => {
+    clearHistory();
+    if (combinedTrades.length > 0) {
+      clearCombinedTrades();
+    }
+    setShowPnlByMarket(false);
+  };
+
+  const realHistory = unifiedHistory.filter(t => t && !t.is_virtual_trade && t.status !== 'nil');
   const wins = realHistory.filter(t => t.status === 'won').length;
   const losses = realHistory.filter(t => t.status === 'lost').length;
   
@@ -100,6 +205,9 @@ export function TradeHistory({ className }: TradeHistoryProps) {
   };
 
   const formatMarket = (symbol: string) => {
+    if (!symbol) return '-';
+    const oneSecMatch = symbol.match(/^1HZ(\d+)V$/i);
+    if (oneSecMatch) return `${oneSecMatch[1]}(1s)`;
     return symbol.replace('R_', '').replace('VOL', '').trim();
   };
 
@@ -138,12 +246,12 @@ export function TradeHistory({ className }: TradeHistoryProps) {
         </h3>
         <div className="flex items-center gap-2">
           <Badge variant="secondary" className="text-[7px] font-black uppercase tracking-tighter bg-white/10 text-foreground px-1 h-4">
-            {history.length}
+            {unifiedHistory.length}
           </Badge>
           <Button 
             variant="ghost" 
             size="sm" 
-            onClick={clearHistory}
+            onClick={handleClearAll}
             aria-label="Clear Trade History"
             title="Clear Trade History"
             className="h-5 px-1 text-[7px] font-black uppercase tracking-widest text-muted-foreground hover:text-red-500 transition-colors"
@@ -152,6 +260,91 @@ export function TradeHistory({ className }: TradeHistoryProps) {
             Clear
           </Button>
         </div>
+      </div>
+
+      {/* Profit by Volatility Dropdown Toggle */}
+      <div className="px-2.5 py-1.5 border-b border-white/5 bg-background/40">
+        <div className="flex items-center justify-between gap-1.5">
+          <button
+            type="button"
+            onClick={handleTogglePnlDropdown}
+            className={cn(
+              'flex-1 flex items-center justify-between gap-1.5 px-2 py-1 rounded-md border text-[9px] font-bold transition-colors',
+              showPnlByMarket
+                ? 'border-primary/50 bg-primary/15 text-foreground'
+                : 'border-white/10 bg-white/[0.03] text-muted-foreground hover:text-foreground hover:bg-white/[0.06]'
+            )}
+          >
+            <span className="inline-flex items-center gap-1.5 truncate">
+              <BarChart3 className="w-3 h-3 text-primary shrink-0" />
+              <span>Profit by Volatility</span>
+              {marketSummaries.length > 0 && (
+                <span className="px-1 py-0.5 rounded bg-white/10 text-[8px] font-code tabular-nums text-foreground">
+                  {marketSummaries.length}
+                </span>
+              )}
+            </span>
+            {showPnlByMarket ? (
+              <ChevronUp className="w-3 h-3 shrink-0" />
+            ) : (
+              <ChevronDown className="w-3 h-3 shrink-0" />
+            )}
+          </button>
+          {showPnlByMarket && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={triggerPnlScan}
+              title="Refresh & Scan Volatility P&L"
+              aria-label="Refresh Volatility P&L"
+              className="h-6 w-6 p-0 text-muted-foreground hover:text-primary shrink-0"
+            >
+              <RefreshCw className={cn('w-3 h-3', isScanningPnl && 'animate-spin')} />
+            </Button>
+          )}
+        </div>
+
+        {showPnlByMarket && (
+          <div className="mt-2 rounded-lg border border-white/10 bg-background/80 divide-y divide-white/5 overflow-hidden">
+            {marketSummaries.length === 0 ? (
+              <div className="px-2.5 py-3 text-center text-[9px] text-muted-foreground">
+                No settled real trades yet.
+              </div>
+            ) : (
+              marketSummaries.map((m) => {
+                const winRate = m.count > 0 ? (m.wins / m.count) * 100 : 0;
+                return (
+                  <div
+                    key={m.symbol}
+                    className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[10px]"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-bold text-foreground truncate leading-tight">
+                        {m.name}
+                      </div>
+                      <div className="text-[8px] font-code text-muted-foreground tabular-nums">
+                        {m.wins}W / {m.losses}L · {winRate.toFixed(0)}%
+                      </div>
+                    </div>
+                    <span
+                      className={cn(
+                        'font-code text-[11px] font-black tabular-nums whitespace-nowrap shrink-0',
+                        m.net > 0
+                          ? 'text-green-400'
+                          : m.net < 0
+                          ? 'text-red-400'
+                          : 'text-muted-foreground'
+                      )}
+                    >
+                      {m.net > 0 ? '+' : ''}${m.net.toFixed(2)}
+                    </span>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        )}
       </div>
 
       <div className="grid grid-cols-3 divide-x divide-white/5 border-b border-white/5 bg-background/50">
@@ -229,14 +422,14 @@ export function TradeHistory({ className }: TradeHistoryProps) {
             </TableRow>
           </TableHeader>
           <TableBody>
-            {history.length === 0 ? (
+            {unifiedHistory.length === 0 ? (
               <TableRow className="border-none">
                 <TableCell colSpan={5} className="text-center py-16 text-muted-foreground text-[8px] font-black uppercase italic opacity-40">
                   Awaiting...
                 </TableCell>
               </TableRow>
             ) : (
-              history.map((trade) => (
+              unifiedHistory.map((trade) => (
                 <TableRow key={trade.id} className="hover:bg-white/5 transition-colors border-white/5 last:border-0 h-9">
                   <TableCell className="py-1 px-1">
                     <span

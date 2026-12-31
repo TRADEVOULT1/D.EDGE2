@@ -2644,3 +2644,1254 @@ export async function optimizeBacktestStrategyAsync(params: {
     results: verifiedResults,
   };
 }
+
+// ============================================================================
+// Multi-Market Optimization (Individual per-market + Unified Cross-Market)
+// ============================================================================
+
+export type OptimizerScopeMode = 'single' | 'multi_individual' | 'multi_unified';
+
+export interface MultiMarketIndividualEntry {
+  symbol: string;
+  marketName: string;
+  tickCount: number;
+  startEpoch: number;
+  endEpoch: number;
+  summary: OptimizationSummary;
+}
+
+export interface MultiMarketIndividualOptimizationSummary {
+  cancelled: boolean;
+  strategy: BacktestStrategyId;
+  durationMs: number;
+  totalMarkets: number;
+  marketsWithWinners: number;
+  entries: MultiMarketIndividualEntry[];
+}
+
+export interface UnifiedPerMarketResult {
+  symbol: string;
+  marketName: string;
+  tickCount: number;
+  startEpoch: number;
+  endEpoch: number;
+  netPnl: number;
+  finalBalance: number;
+  wins: number;
+  losses: number;
+  virtualWins: number;
+  virtualLosses: number;
+  winRate: number;
+  maxStake: number;
+  maxConsecutiveLosses: number;
+  maxConsecutiveLossAmount: number;
+  resetCount: number;
+  maxDrawdown: number;
+  maxDailyDrawdown: number;
+  status: BacktestRunnerState['status'];
+  profitable: boolean;
+  passedAllRules: boolean;
+  verifiedState: BacktestRunnerState;
+}
+
+export interface UnifiedCrossMarketCandidate {
+  rank: number;
+  recoveryMode: BacktestRecoveryMode;
+  isModeBest: boolean;
+  config: BacktestConfig;
+  summary: string;
+  totalMarkets: number;
+  profitableMarketsCount: number;
+  safeMarketsCount: number;
+  allMarketsProfitable: boolean;
+  allMarketsSafe: boolean;
+  combinedNetPnl: number;
+  minMarketNetPnl: number;
+  maxMarketNetPnl: number;
+  totalWins: number;
+  totalLosses: number;
+  avgWinRate: number;
+  worstMaxStake: number;
+  worstConsecutiveLosses: number;
+  worstDrawdown: number;
+  worstDailyDrawdown: number;
+  totalResets: number;
+  score: number;
+  perMarket: UnifiedPerMarketResult[];
+}
+
+export interface UnifiedCrossMarketOptimizationSummary {
+  cancelled: boolean;
+  strategy: BacktestStrategyId;
+  durationMs: number;
+  totalMarkets: number;
+  marketNames: Array<{ symbol: string; marketName: string; tickCount: number }>;
+  combosTested: number;
+  universalRawPassed: number;
+  universalVerifiedCount: number;
+  partialMatchesCount: number;
+  modeSummaries: Array<{
+    mode: BacktestRecoveryMode;
+    label: string;
+    tested: number;
+    universalPassed: number;
+    bestCombinedPnl: number | null;
+    bestMinMarketPnl: number | null;
+    bestAllProfitable: boolean;
+  }>;
+  results: UnifiedCrossMarketCandidate[];
+}
+
+export interface MultiMarketOptimizationProgress {
+  mode: 'multi_individual' | 'multi_unified';
+  phase: 'signals' | 'risk' | 'verify';
+  label: string;
+  currentMarket?: string;
+  currentCombo?: string;
+  marketIndex: number;
+  totalMarkets: number;
+  testedCount: number;
+  totalCount: number;
+  percent: number;
+  passedCount: number;
+  bestMetricLabel?: string;
+}
+
+function buildResetVariantsForOptimizer(constraints: OptimizationConstraints): Array<{
+  maxLimitMode: 'consecutive' | 'stake';
+  maxMartingale: number;
+  maxStakeLimit: number;
+  maxMartingaleAction: 'reset';
+  badge: string;
+}> {
+  const limitMode: 'consecutive' | 'stake' = constraints.maxLimitMode ?? 'consecutive';
+  const resetMode: OptimizerResetMode = constraints.resetMode ?? 'both';
+  if (limitMode === 'stake') {
+    if (resetMode === 'reset') {
+      return [
+        {
+          maxLimitMode: 'stake',
+          maxMartingale: 0,
+          maxStakeLimit: constraints.maxStakeAllowed,
+          maxMartingaleAction: 'reset',
+          badge: constraints.maxStakeAllowed > 0 ? ` · Reset@$${constraints.maxStakeAllowed}` : '',
+        },
+      ];
+    }
+    if (resetMode === 'off') {
+      return [
+        {
+          maxLimitMode: 'stake',
+          maxMartingale: 0,
+          maxStakeLimit: 0,
+          maxMartingaleAction: 'reset',
+          badge: '',
+        },
+      ];
+    }
+    return [
+      {
+        maxLimitMode: 'stake',
+        maxMartingale: 0,
+        maxStakeLimit: 0,
+        maxMartingaleAction: 'reset',
+        badge: '',
+      },
+      ...(constraints.maxStakeAllowed > 0
+        ? [
+            {
+              maxLimitMode: 'stake' as const,
+              maxMartingale: 0,
+              maxStakeLimit: constraints.maxStakeAllowed,
+              maxMartingaleAction: 'reset' as const,
+              badge: ` · Reset@$${constraints.maxStakeAllowed}`,
+            },
+          ]
+        : []),
+    ];
+  }
+  if (resetMode === 'reset') {
+    return [
+      {
+        maxLimitMode: 'consecutive',
+        maxMartingale: constraints.maxMartingaleAllowed,
+        maxStakeLimit: 0,
+        maxMartingaleAction: 'reset',
+        badge: constraints.maxMartingaleAllowed > 0 ? ` · Reset@${constraints.maxMartingaleAllowed}` : '',
+      },
+    ];
+  }
+  if (resetMode === 'off') {
+    return [
+      {
+        maxLimitMode: 'consecutive',
+        maxMartingale: 0,
+        maxStakeLimit: 0,
+        maxMartingaleAction: 'reset',
+        badge: '',
+      },
+    ];
+  }
+  return [
+    {
+      maxLimitMode: 'consecutive',
+      maxMartingale: 0,
+      maxStakeLimit: 0,
+      maxMartingaleAction: 'reset',
+      badge: '',
+    },
+    {
+      maxLimitMode: 'consecutive',
+      maxMartingale: constraints.maxMartingaleAllowed,
+      maxStakeLimit: 0,
+      maxMartingaleAction: 'reset',
+      badge: constraints.maxMartingaleAllowed > 0 ? ` · Reset@${constraints.maxMartingaleAllowed}` : '',
+    },
+  ];
+}
+
+function computeExactLedgerDrawdown(st: BacktestRunnerState): {
+  maxDrawdown: number;
+  maxDailyDrawdown: number;
+} {
+  let exactRunningPnl = 0;
+  let exactPeakPnl = 0;
+  let exactMaxDrawdown = 0;
+  let exactCurDayKey = -1;
+  let exactDayPnl = 0;
+  let exactDayPeakPnl = 0;
+  let exactMaxDailyDrawdown = 0;
+  let tIdx = st.trades.length - 1;
+  while (tIdx >= 0) {
+    const first = st.trades[tIdx];
+    if (!first || first.isVirtual || first.status === 'open') {
+      tIdx -= 1;
+      continue;
+    }
+    const batchTick = first.tickIndex;
+    const batchDayKey = toLocalDayKey(first.epoch);
+    let batchPnl = 0;
+    while (tIdx >= 0) {
+      const tr = st.trades[tIdx];
+      if (!tr || tr.isVirtual || tr.status === 'open' || tr.tickIndex !== batchTick) break;
+      batchPnl = round2(batchPnl + tr.profit);
+      tIdx -= 1;
+    }
+    exactRunningPnl = round2(exactRunningPnl + batchPnl);
+    if (exactRunningPnl > exactPeakPnl) exactPeakPnl = exactRunningPnl;
+    const dd = round2(exactPeakPnl - exactRunningPnl);
+    if (dd > exactMaxDrawdown) exactMaxDrawdown = dd;
+
+    if (batchDayKey !== exactCurDayKey) {
+      exactCurDayKey = batchDayKey;
+      exactDayPnl = 0;
+      exactDayPeakPnl = 0;
+    }
+    exactDayPnl = round2(exactDayPnl + batchPnl);
+    if (exactDayPnl > exactDayPeakPnl) exactDayPeakPnl = exactDayPnl;
+    const dayDd = round2(exactDayPeakPnl - exactDayPnl);
+    if (dayDd > exactMaxDailyDrawdown) exactMaxDailyDrawdown = dayDd;
+  }
+  return { maxDrawdown: exactMaxDrawdown, maxDailyDrawdown: exactMaxDailyDrawdown };
+}
+
+/**
+ * Optimize every selected saved market individually and return each market's best settings.
+ */
+export async function optimizeMultipleMarketsIndividuallyAsync(params: {
+  packs: BacktestTickPack[];
+  baseConfig: BacktestConfig;
+  constraints: OptimizationConstraints;
+  makePayoutRatioResolver: (symbol: string) => (contractType: string, barrier?: number) => number;
+  onProgress?: (progress: MultiMarketOptimizationProgress) => void;
+  shouldCancel?: () => boolean;
+}): Promise<MultiMarketIndividualOptimizationSummary> {
+  const { packs, baseConfig, constraints, makePayoutRatioResolver, onProgress, shouldCancel } = params;
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const entries: MultiMarketIndividualEntry[] = [];
+  const totalMarkets = packs.length;
+
+  for (let i = 0; i < totalMarkets; i++) {
+    if (shouldCancel?.()) {
+      return {
+        cancelled: true,
+        strategy: constraints.strategy,
+        durationMs: Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt),
+        totalMarkets,
+        marketsWithWinners: entries.filter((e) => e.summary.results.length > 0).length,
+        entries,
+      };
+    }
+
+    const pack = packs[i];
+    const summary = await optimizeBacktestStrategyAsync({
+      pack,
+      baseConfig,
+      constraints,
+      payoutRatioResolver: makePayoutRatioResolver(pack.symbol),
+      shouldCancel,
+      onProgress: (p) => {
+        const overallPct = Math.min(
+          99,
+          Math.max(1, Math.round(((i + p.percent / 100) / Math.max(1, totalMarkets)) * 100))
+        );
+        onProgress?.({
+          mode: 'multi_individual',
+          phase: p.phase,
+          label: `Market ${i + 1}/${totalMarkets} (${pack.marketName || pack.symbol}) · ${p.label}`,
+          currentMarket: pack.symbol,
+          currentCombo: p.currentCombo,
+          marketIndex: i,
+          totalMarkets,
+          testedCount: p.testedCount,
+          totalCount: p.totalCount,
+          percent: overallPct,
+          passedCount: p.passedCount,
+          bestMetricLabel: p.bestNetPnl !== null ? `Best +$${p.bestNetPnl.toFixed(2)}` : undefined,
+        });
+      },
+    });
+
+    if (summary.cancelled) {
+      return {
+        cancelled: true,
+        strategy: constraints.strategy,
+        durationMs: Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt),
+        totalMarkets,
+        marketsWithWinners: entries.filter((e) => e.summary.results.length > 0).length,
+        entries,
+      };
+    }
+
+    entries.push({
+      symbol: pack.symbol,
+      marketName: pack.marketName || pack.symbol,
+      tickCount: pack.tickCount,
+      startEpoch: pack.startEpoch,
+      endEpoch: pack.endEpoch,
+      summary,
+    });
+  }
+
+  return {
+    cancelled: false,
+    strategy: constraints.strategy,
+    durationMs: Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt),
+    totalMarkets,
+    marketsWithWinners: entries.filter((e) => e.summary.results.length > 0).length,
+    entries,
+  };
+}
+
+interface UnifiedMarketContext {
+  pack: BacktestTickPack;
+  digits: Uint8Array;
+  dayKeys: Int32Array;
+  ratioByCode: Float64Array;
+  resolver: (contractType: string, barrier?: number) => number;
+}
+
+interface UnifiedSignalSpec {
+  key: string;
+  label: string;
+  patch: Partial<BacktestConfig>;
+  buildSignals: (ctx: UnifiedMarketContext) => {
+    signalCodes: Int8Array;
+    matchReadyMasks?: Uint16Array;
+    matchFallbackMasks?: Uint16Array;
+  };
+}
+
+/**
+ * Jointly optimize ONE single strategy configuration across ALL selected markets simultaneously,
+ * prioritizing configurations that pass all risk rules AND are strictly profitable on EVERY market.
+ */
+export async function optimizeUnifiedCrossMarketAsync(params: {
+  packs: BacktestTickPack[];
+  baseConfig: BacktestConfig;
+  constraints: OptimizationConstraints;
+  makePayoutRatioResolver: (symbol: string) => (contractType: string, barrier?: number) => number;
+  onProgress?: (progress: MultiMarketOptimizationProgress) => void;
+  shouldCancel?: () => boolean;
+}): Promise<UnifiedCrossMarketOptimizationSummary> {
+  const { packs, baseConfig, constraints, makePayoutRatioResolver, onProgress, shouldCancel } = params;
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const strategy = constraints.strategy;
+  const scanDepth: OptimizerScanDepth = constraints.scanDepth ?? 'balanced';
+  const limitMode: 'consecutive' | 'stake' = constraints.maxLimitMode ?? 'consecutive';
+  const dailyDdLimit = Math.max(0, Number(constraints.maxDailyDrawdown) || 0);
+  const profitMin = Math.max(0, Number(constraints.profitRangeMin) || 0);
+  const profitMax = Math.max(0, Number(constraints.profitRangeMax) || 0);
+  const hasProfitRange = profitMin > 0 || profitMax > 0;
+  const isWithinProfitRange = (pnl: number): boolean => {
+    if (profitMin > 0 && pnl < profitMin) return false;
+    if (profitMax > 0 && pnl > profitMax) return false;
+    return true;
+  };
+
+  const activeModes: BacktestRecoveryMode[] =
+    strategy === 'digit_match' ? ['standard'] : ['standard', 'auto_martingale', 'ratio_recovery'];
+
+  const modeStats: Record<BacktestRecoveryMode, { tested: number; universalPassed: number }> = {
+    standard: { tested: 0, universalPassed: 0 },
+    auto_martingale: { tested: 0, universalPassed: 0 },
+    ratio_recovery: { tested: 0, universalPassed: 0 },
+  };
+
+  const marketNames = packs.map((p) => ({
+    symbol: p.symbol,
+    marketName: p.marketName || p.symbol,
+    tickCount: p.tickCount,
+  }));
+
+  const makeEmptyModeSummaries = () =>
+    activeModes.map((m) => ({
+      mode: m,
+      label: recoveryModeLabel(m),
+      tested: modeStats[m].tested,
+      universalPassed: modeStats[m].universalPassed,
+      bestCombinedPnl: null,
+      bestMinMarketPnl: null,
+      bestAllProfitable: false,
+    }));
+
+  const validPacks = packs.filter((p) => p.tickCount >= 20);
+  if (validPacks.length === 0) {
+    return {
+      cancelled: false,
+      strategy,
+      durationMs: 0,
+      totalMarkets: 0,
+      marketNames,
+      combosTested: 0,
+      universalRawPassed: 0,
+      universalVerifiedCount: 0,
+      partialMatchesCount: 0,
+      modeSummaries: makeEmptyModeSummaries(),
+      results: [],
+    };
+  }
+
+  const yieldToUi = async () => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  };
+
+  onProgress?.({
+    mode: 'multi_unified',
+    phase: 'signals',
+    label: `Preparing ${validPacks.length} markets for cross-market optimization...`,
+    marketIndex: 0,
+    totalMarkets: validPacks.length,
+    testedCount: 0,
+    totalCount: 1,
+    percent: 2,
+    passedCount: 0,
+  });
+  await yieldToUi();
+
+  // Precompute digits, day keys, and payout ratios once per market
+  const contexts: UnifiedMarketContext[] = validPacks.map((pack) => {
+    const len = pack.tickCount;
+    const digits = new Uint8Array(len);
+    const dayKeys = new Int32Array(len);
+    for (let i = 0; i < len; i++) {
+      const d = getDigit(pack.quotes[i], pack.symbol);
+      digits[i] = d >= 0 && d <= 9 ? d : 0;
+      dayKeys[i] = toLocalDayKey(pack.epochs[i]);
+    }
+    const resolver = makePayoutRatioResolver(pack.symbol);
+    const ratioByCode = new Float64Array(40);
+    ratioByCode[0] = resolver('even');
+    ratioByCode[1] = resolver('odd');
+    for (let b = 0; b <= 8; b++) ratioByCode[10 + b] = resolver('over', b);
+    for (let b = 1; b <= 9; b++) ratioByCode[20 + b] = resolver('under', b);
+    for (let d = 0; d <= 9; d++) ratioByCode[30 + d] = resolver('match', d);
+    return { pack, digits, dayKeys, ratioByCode, resolver };
+  });
+
+  // Build identical signal preset specifications across all markets
+  const signalSpecs: UnifiedSignalSpec[] = [];
+  if (strategy === 'ai_trade') {
+    const aiMode: OptimizerAiMode = constraints.aiScannerMode ?? baseConfig.aiScannerMode ?? 'over_under';
+    const overB = Math.max(0, Math.min(8, constraints.aiOverBarrier ?? baseConfig.barrier ?? 4));
+    const underB = Math.max(1, Math.min(9, constraints.aiUnderBarrier ?? baseConfig.underBarrier ?? 5));
+    const winMin = Math.max(3, Math.min(150, Math.floor(constraints.aiWindowMin ?? 5)));
+    const winMax = Math.max(winMin, Math.min(winMin + 80, Math.floor(constraints.aiWindowMax ?? 30)));
+    const missMin = Math.max(1, Math.min(8, Math.floor(constraints.aiMissingMin ?? 1)));
+    const missMaxRequested = Math.max(missMin, Math.min(9, Math.floor(constraints.aiMissingMax ?? 5)));
+    const modesToScan: Array<'over_under' | 'even_odd'> =
+      aiMode === 'both' ? ['over_under', 'even_odd'] : [aiMode];
+
+    for (const scanMode of modesToScan) {
+      const maxValidMiss =
+        scanMode === 'even_odd'
+          ? Math.min(5, missMaxRequested)
+          : Math.min(Math.max(9 - overB, underB), missMaxRequested);
+      const safeMissMax = Math.max(missMin, maxValidMiss);
+      for (let win = winMin; win <= winMax; win++) {
+        for (let miss = missMin; miss <= safeMissMax; miss++) {
+          signalSpecs.push({
+            key: `ai-${scanMode}-${overB}-${underB}-${win}-${miss}`,
+            label:
+              scanMode === 'even_odd'
+                ? `AI E/O W${win} M${miss}`
+                : `AI O${overB}/U${underB} W${win} M${miss}`,
+            patch: {
+              aiScannerMode: scanMode,
+              barrier: overB,
+              underBarrier: underB,
+              aiTickSample: win,
+              aiMissingDigitsCount: miss,
+            },
+            buildSignals: (ctx) => ({
+              signalCodes: buildAiSignalArray({
+                digits: ctx.digits,
+                totalTicks: ctx.pack.tickCount,
+                aiScannerMode: scanMode,
+                aiTickSample: win,
+                aiMissingDigitsCount: miss,
+                barrier: overB,
+                underBarrier: underB,
+              }),
+            }),
+          });
+        }
+      }
+    }
+  } else if (strategy === 'dex_even_odd') {
+    const windows =
+      scanDepth === 'exhaustive'
+        ? [100, 150, 200, 300, 400, 500, 750, 1000, 1500, 2000]
+        : [150, 300, 500, 750, 1000, 1500];
+    const lenPairs: Array<[number, number]> =
+      scanDepth === 'exhaustive'
+        ? [[2, 3], [2, 4], [2, 5], [3, 4], [3, 5], [3, 6], [4, 5], [4, 6]]
+        : [[2, 3], [2, 4], [3, 4], [3, 5]];
+    for (const win of windows) {
+      for (const [minLen, maxLen] of lenPairs) {
+        signalSpecs.push({
+          key: `dex-eo-${win}-${minLen}-${maxLen}`,
+          label: `Dex E/O W${win} L${minLen}-${maxLen}`,
+          patch: { dexTickCount: win, dexPatternMinLen: minLen, dexPatternMaxLen: maxLen },
+          buildSignals: (ctx) => ({
+            signalCodes: buildDexSignalArray({
+              digits: ctx.digits,
+              totalTicks: ctx.pack.tickCount,
+              mode: 'even_odd',
+              barrier: baseConfig.barrier,
+              windowLen: win,
+              minLen,
+              maxLen,
+            }),
+          }),
+        });
+      }
+    }
+  } else if (strategy === 'dex_over_under') {
+    const barriers =
+      constraints.dexOverBarrier !== undefined
+        ? [Math.max(0, Math.min(8, constraints.dexOverBarrier))]
+        : scanDepth === 'exhaustive'
+        ? [0, 1, 2, 3, 4, 5, 6]
+        : [1, 2, 3, 4, 5];
+    const windows =
+      scanDepth === 'exhaustive' ? [150, 250, 400, 500, 750, 1000] : [250, 500, 1000];
+    const lenPairs: Array<[number, number]> =
+      scanDepth === 'exhaustive'
+        ? [[2, 3], [2, 4], [2, 5], [3, 4], [3, 5], [4, 6]]
+        : [[2, 3], [2, 4], [3, 5]];
+    for (const b of barriers) {
+      for (const win of windows) {
+        for (const [minLen, maxLen] of lenPairs) {
+          signalSpecs.push({
+            key: `dex-ou-${b}-${win}-${minLen}-${maxLen}`,
+            label: `Dex O${b}/U${9 - b} W${win} L${minLen}-${maxLen}`,
+            patch: {
+              barrier: b,
+              underBarrier: 9 - b,
+              dexTickCount: win,
+              dexPatternMinLen: minLen,
+              dexPatternMaxLen: maxLen,
+            },
+            buildSignals: (ctx) => ({
+              signalCodes: buildDexSignalArray({
+                digits: ctx.digits,
+                totalTicks: ctx.pack.tickCount,
+                mode: 'over_under',
+                barrier: b,
+                windowLen: win,
+                minLen,
+                maxLen,
+              }),
+            }),
+          });
+        }
+      }
+    }
+  } else if (strategy === 'continuity') {
+    for (let streak = 2; streak <= 10; streak++) {
+      signalSpecs.push({
+        key: `cont-${streak}`,
+        label: `Continuity Streak ${streak}`,
+        patch: { streakTarget: streak },
+        buildSignals: (ctx) => ({
+          signalCodes: buildContinuitySignalArray(ctx.digits, ctx.pack.tickCount, streak),
+        }),
+      });
+    }
+  } else if (strategy === 'over_under_dominance') {
+    const barriers: Array<[number, number]> = [
+      [0, 9], [1, 8], [2, 7], [3, 6], [4, 5], [5, 4], [6, 3],
+    ];
+    for (const [overB, underB] of barriers) {
+      signalSpecs.push({
+        key: `dom-${overB}-${underB}`,
+        label: `Dominance O${overB}/U${underB}`,
+        patch: { barrier: overB, underBarrier: underB },
+        buildSignals: (ctx) => ({
+          signalCodes: buildDominanceSignalArray(ctx.digits, ctx.pack.tickCount, overB, underB),
+        }),
+      });
+    }
+  } else if (strategy === 'digit_match') {
+    const dMin = Math.max(1, Math.min(5, Math.floor(constraints.matchDigitsMin ?? 1)));
+    const dMax = Math.max(dMin, Math.min(5, Math.floor(constraints.matchDigitsMax ?? 3)));
+    const sMin = Math.max(5, Math.min(500, Math.floor(constraints.matchSampleMin ?? 15)));
+    const sMax = Math.max(sMin, Math.min(500, Math.floor(constraints.matchSampleMax ?? 60)));
+    const span = sMax - sMin;
+    const step = scanDepth === 'exhaustive' || span <= 40 ? 1 : Math.ceil(span / 35);
+    const sampleSizes: number[] = [];
+    for (let s = sMin; s <= sMax; s += step) sampleSizes.push(s);
+    if (sampleSizes[sampleSizes.length - 1] !== sMax) sampleSizes.push(sMax);
+
+    for (let dCount = dMin; dCount <= dMax; dCount++) {
+      for (const sSize of sampleSizes) {
+        signalSpecs.push({
+          key: `match-${dCount}-${sSize}`,
+          label: `Match Scanner D${dCount} S${sSize}`,
+          patch: {
+            matchStrategy: 'scanner',
+            matchDigitsToAnalyze: dCount,
+            matchTickSample: sSize,
+          },
+          buildSignals: (ctx) => {
+            const emptySignals = new Int8Array(ctx.pack.tickCount);
+            emptySignals.fill(-1);
+            const { readyMasks, fallbackMasks } = buildDigitMatchScannerMasks(
+              ctx.digits,
+              ctx.pack.tickCount,
+              sSize,
+              dCount
+            );
+            return { signalCodes: emptySignals, matchReadyMasks: readyMasks, matchFallbackMasks: fallbackMasks };
+          },
+        });
+      }
+    }
+  }
+
+  const resetVariants = buildResetVariantsForOptimizer(constraints);
+  const isExhaustive = scanDepth === 'exhaustive';
+  const coreRisks = isExhaustive ? [] : buildCoreRiskProfiles(strategy, constraints);
+  const fineByMode: Record<BacktestRecoveryMode, RiskProfile[]> = {
+    standard: isExhaustive ? [] : buildFineRiskProfilesForMode('standard', strategy, constraints, 'balanced'),
+    auto_martingale: isExhaustive
+      ? []
+      : buildFineRiskProfilesForMode('auto_martingale', strategy, constraints, 'balanced'),
+    ratio_recovery: isExhaustive
+      ? []
+      : buildFineRiskProfilesForMode('ratio_recovery', strategy, constraints, 'balanced'),
+  };
+  const exhaustiveRisks = isExhaustive
+    ? buildExhaustiveRiskProfiles(strategy, constraints, activeModes)
+    : [];
+
+  const seenKeys = new Set<string>();
+  const configKey = (c: BacktestConfig): string =>
+    [
+      c.strategy, c.recoveryMode, c.martingaleMultiplier,
+      c.isHunterEnabled, c.isHunterCountEnabled, c.hunterCountLimit,
+      c.isLossHookEnabled, c.lossHookThreshold,
+      c.isVirtualShiftsEnabled, c.virtualShiftsThreshold,
+      c.barrier, c.underBarrier, c.matchDigit,
+      c.matchStrategy ?? 'scanner', c.matchDigitsToAnalyze ?? 1, c.matchTickSample ?? 30,
+      c.dexTickCount, c.dexPatternMinLen, c.dexPatternMaxLen, c.streakTarget,
+      c.aiScannerMode, c.aiTickSample, c.aiMissingDigitsCount,
+      c.ratioConsecutivesToSwitch, c.ratioStepRecovery,
+      c.maxLimitMode ?? 'consecutive', c.maxMartingale, c.maxStakeLimit ?? 0, c.maxMartingaleAction,
+    ].join('|');
+
+  interface CrossCandidate {
+    spec: UnifiedSignalSpec;
+    cfg: BacktestConfig;
+    allSafe: boolean;
+    allProfitable: boolean;
+    safeCount: number;
+    profitableCount: number;
+    combinedPnl: number;
+    minMarketPnl: number;
+    worstDrawdown: number;
+    worstConsec: number;
+    score: number;
+  }
+
+  const universalByMode: Record<BacktestRecoveryMode, CrossCandidate[]> = {
+    standard: [],
+    auto_martingale: [],
+    ratio_recovery: [],
+  };
+  const partialByMode: Record<BacktestRecoveryMode, CrossCandidate[]> = {
+    standard: [],
+    auto_martingale: [],
+    ratio_recovery: [],
+  };
+  const stage1SpecBestByMode: Record<BacktestRecoveryMode, Map<string, { spec: UnifiedSignalSpec; score: number }>> = {
+    standard: new Map(),
+    auto_martingale: new Map(),
+    ratio_recovery: new Map(),
+  };
+
+  let combosTested = 0;
+  let universalRawPassed = 0;
+  let bestUniversalCombined: number | null = null;
+
+  const evaluateAcrossAllMarkets = (
+    spec: UnifiedSignalSpec,
+    signalsByMarket: Array<{ signalCodes: Int8Array; matchReadyMasks?: Uint16Array; matchFallbackMasks?: Uint16Array }>,
+    cfg: BacktestConfig
+  ): CrossCandidate => {
+    combosTested++;
+    modeStats[cfg.recoveryMode].tested++;
+
+    let safeCount = 0;
+    let profitableCount = 0;
+    let combinedPnl = 0;
+    let minMarketPnl = Infinity;
+    let worstDrawdown = 0;
+    let worstConsec = 0;
+    let totalWins = 0;
+    let totalLosses = 0;
+
+    for (let m = 0; m < contexts.length; m++) {
+      const ctx = contexts[m];
+      const sig = signalsByMarket[m];
+      const out = simulateFastOnSignals({
+        digits: ctx.digits,
+        dayKeys: ctx.dayKeys,
+        signalCodes: sig.signalCodes,
+        matchReadyMasks: sig.matchReadyMasks,
+        matchFallbackMasks: sig.matchFallbackMasks,
+        config: cfg,
+        constraints,
+        ratioByCode: ctx.ratioByCode,
+      });
+
+      const pnl = constraints.takeProfit > 0 ? out.fullPackNetPnl : out.netPnl;
+      const hasTrades = out.wins + out.losses > 0;
+      const breachedSl = out.hitSl || out.hitCapital || (constraints.takeProfit > 0 && out.fullPackSlHits > 0);
+      const breachedDailyDd =
+        dailyDdLimit > 0 &&
+        (out.hitDailyDrawdown ||
+          out.maxDailyDrawdown >= dailyDdLimit ||
+          (constraints.takeProfit > 0 && out.fullPackMaxDailyDrawdown >= dailyDdLimit));
+      const peakConsec = constraints.takeProfit > 0 ? Math.max(out.maxConsecutiveLosses, out.fullPackPeakConsec) : out.maxConsecutiveLosses;
+      const peakStake = constraints.takeProfit > 0 ? Math.max(out.maxStake, out.fullPackPeakStake) : out.maxStake;
+      const breachedConsec =
+        limitMode === 'consecutive' && constraints.maxMartingaleAllowed > 0 && peakConsec > constraints.maxMartingaleAllowed;
+      const breachedStake =
+        limitMode === 'stake' && constraints.maxStakeAllowed > 0 && peakStake > constraints.maxStakeAllowed;
+      const breachedProfitRange = hasProfitRange && !isWithinProfitRange(pnl);
+
+      const isProfitable = hasTrades && pnl > 0;
+      const isSafe = hasTrades && !breachedSl && !breachedDailyDd && !breachedConsec && !breachedStake && !breachedProfitRange && isProfitable;
+
+      if (isProfitable) profitableCount++;
+      if (isSafe) safeCount++;
+
+      combinedPnl = round2(combinedPnl + pnl);
+      if (pnl < minMarketPnl) minMarketPnl = pnl;
+      if (out.maxDrawdown > worstDrawdown) worstDrawdown = out.maxDrawdown;
+      if (peakConsec > worstConsec) worstConsec = peakConsec;
+      totalWins += out.wins;
+      totalLosses += out.losses;
+    }
+
+    if (!Number.isFinite(minMarketPnl)) minMarketPnl = 0;
+    const allSafe = safeCount === contexts.length;
+    const allProfitable = profitableCount === contexts.length;
+    const avgWinRate = totalWins + totalLosses > 0 ? (totalWins / (totalWins + totalLosses)) * 100 : 0;
+
+    // Heavily reward universal safety & profitability across ALL markets, then balanced worst-market & combined PnL
+    const score =
+      (allSafe ? 1_000_000 : 0) +
+      safeCount * 10_000 +
+      profitableCount * 2_000 +
+      combinedPnl * 3 +
+      minMarketPnl * 5 +
+      avgWinRate * 0.5 -
+      worstDrawdown * 1.2 -
+      worstConsec * 10;
+
+    if (allSafe) {
+      universalRawPassed++;
+      modeStats[cfg.recoveryMode].universalPassed++;
+      if (bestUniversalCombined === null || combinedPnl > bestUniversalCombined) {
+        bestUniversalCombined = combinedPnl;
+      }
+    }
+
+    return {
+      spec,
+      cfg,
+      allSafe,
+      allProfitable,
+      safeCount,
+      profitableCount,
+      combinedPnl,
+      minMarketPnl,
+      worstDrawdown,
+      worstConsec,
+      score,
+    };
+  };
+
+  const POOL_LIMIT = 80;
+  const pushCrossCandidate = (entry: CrossCandidate) => {
+    const targetPool = entry.allSafe
+      ? universalByMode[entry.cfg.recoveryMode]
+      : partialByMode[entry.cfg.recoveryMode];
+    if (!entry.allSafe && entry.profitableCount === 0) return;
+    targetPool.push(entry);
+    if (targetPool.length > POOL_LIMIT * 2) {
+      targetPool.sort((a, b) => b.score - a.score);
+      targetPool.length = POOL_LIMIT;
+    }
+  };
+
+  const promoteSpecCount = 10;
+  const estFineTotal = activeModes.reduce((acc, m) => acc + fineByMode[m].length, 0);
+  const estTotalCombos = isExhaustive
+    ? signalSpecs.length * exhaustiveRisks.length * resetVariants.length
+    : resetVariants.length * (signalSpecs.length * coreRisks.length + Math.min(signalSpecs.length, promoteSpecCount) * estFineTotal);
+
+  let lastYieldAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+  const runSpecBatch = async (
+    spec: UnifiedSignalSpec,
+    risks: RiskProfile[],
+    phase: 'signals' | 'risk',
+    phaseLabel: string,
+    pctCap: number,
+    pctFloor: number,
+    recordStage1: boolean
+  ): Promise<boolean> => {
+    const signalsByMarket = contexts.map((ctx) => spec.buildSignals(ctx));
+    for (const risk of risks) {
+      for (const rv of resetVariants) {
+        if (shouldCancel?.()) return true;
+
+        const cfg: BacktestConfig = {
+          ...baseConfig,
+          strategy,
+          initialBalance: constraints.initialBalance,
+          stake: constraints.stake,
+          takeProfit: constraints.takeProfit,
+          stopLoss: constraints.stopLoss,
+          maxLimitMode: rv.maxLimitMode,
+          maxMartingale: rv.maxMartingale,
+          maxStakeLimit: rv.maxStakeLimit,
+          maxMartingaleAction: rv.maxMartingaleAction,
+          ...spec.patch,
+          ...risk.patch,
+        };
+        const k = configKey(cfg);
+        if (seenKeys.has(k)) continue;
+        seenKeys.add(k);
+
+        const entry = evaluateAcrossAllMarkets(spec, signalsByMarket, cfg);
+        pushCrossCandidate(entry);
+
+        if (recordStage1) {
+          const map = stage1SpecBestByMode[cfg.recoveryMode];
+          const prev = map.get(spec.key);
+          if (!prev || entry.score > prev.score) {
+            map.set(spec.key, { spec, score: entry.score });
+          }
+        }
+
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        if (now - lastYieldAt >= 45) {
+          lastYieldAt = now;
+          const pct = Math.min(pctCap, Math.max(pctFloor, Math.round((combosTested / Math.max(1, estTotalCombos)) * 82)));
+          onProgress?.({
+            mode: 'multi_unified',
+            phase,
+            label: `${phaseLabel} · ${contexts.length} markets`,
+            currentCombo: `${spec.label} · ${risk.label}${rv.badge}`,
+            marketIndex: 0,
+            totalMarkets: contexts.length,
+            testedCount: combosTested,
+            totalCount: Math.max(combosTested + 1, estTotalCombos),
+            percent: pct,
+            passedCount: universalRawPassed,
+            bestMetricLabel:
+              bestUniversalCombined !== null
+                ? `Universal Best +$${bestUniversalCombined.toFixed(2)}`
+                : undefined,
+          });
+          await yieldToUi();
+        }
+      }
+    }
+    return false;
+  };
+
+  if (isExhaustive) {
+    for (const spec of signalSpecs) {
+      const cancelled = await runSpecBatch(
+        spec,
+        exhaustiveRisks,
+        'risk',
+        'Exhaustive Cross-Market Sweep',
+        82,
+        4,
+        false
+      );
+      if (cancelled) {
+        return {
+          cancelled: true,
+          strategy,
+          durationMs: 0,
+          totalMarkets: contexts.length,
+          marketNames,
+          combosTested,
+          universalRawPassed,
+          universalVerifiedCount: 0,
+          partialMatchesCount: 0,
+          modeSummaries: makeEmptyModeSummaries(),
+          results: [],
+        };
+      }
+    }
+  } else {
+    // Stage 1: Core risk sweep across ALL signal preset definitions on ALL markets
+    for (const spec of signalSpecs) {
+      const cancelled = await runSpecBatch(
+        spec,
+        coreRisks,
+        'signals',
+        'Stage 1/3 · Cross-Market Core Scan',
+        48,
+        4,
+        true
+      );
+      if (cancelled) {
+        return {
+          cancelled: true,
+          strategy,
+          durationMs: 0,
+          totalMarkets: contexts.length,
+          marketNames,
+          combosTested,
+          universalRawPassed,
+          universalVerifiedCount: 0,
+          partialMatchesCount: 0,
+          modeSummaries: makeEmptyModeSummaries(),
+          results: [],
+        };
+      }
+    }
+
+    // Stage 2: Deep +0.1 / +1 tuning on top promoted signal specs per recovery mode across ALL markets
+    for (const mode of activeModes) {
+      const topSpecs = Array.from(stage1SpecBestByMode[mode].values())
+        .sort((a, b) => b.score - a.score)
+        .slice(0, promoteSpecCount)
+        .map((x) => x.spec);
+      const fineRisks = fineByMode[mode];
+      for (const spec of topSpecs) {
+        const cancelled = await runSpecBatch(
+          spec,
+          fineRisks,
+          'risk',
+          `Stage 2/3 · Deep Tuning (${recoveryModeLabel(mode)})`,
+          82,
+          48,
+          false
+        );
+        if (cancelled) {
+          return {
+            cancelled: true,
+            strategy,
+            durationMs: 0,
+            totalMarkets: contexts.length,
+            marketNames,
+            combosTested,
+            universalRawPassed,
+            universalVerifiedCount: 0,
+            partialMatchesCount: 0,
+            modeSummaries: makeEmptyModeSummaries(),
+            results: [],
+          };
+        }
+      }
+    }
+  }
+
+  // Pick top distinct cross-market candidates to verify exactly on EVERY market
+  const chosenToVerify: CrossCandidate[] = [];
+  const seenSummaries = new Set<string>();
+  const tryPickCross = (entry: CrossCandidate) => {
+    const fp = formatConfigSummary(entry.cfg);
+    if (seenSummaries.has(fp)) return false;
+    seenSummaries.add(fp);
+    chosenToVerify.push(entry);
+    return true;
+  };
+
+  // Prioritize strict universal winners first (up to 4 per recovery mode)
+  for (const mode of activeModes) {
+    const sorted = universalByMode[mode].slice().sort((a, b) => b.score - a.score);
+    let picked = 0;
+    for (const entry of sorted) {
+      if (tryPickCross(entry)) {
+        picked++;
+        if (picked >= 4) break;
+      }
+    }
+  }
+  const allUniversalSorted = activeModes
+    .flatMap((m) => universalByMode[m])
+    .sort((a, b) => b.score - a.score);
+  for (const entry of allUniversalSorted) {
+    if (chosenToVerify.length >= 12) break;
+    tryPickCross(entry);
+  }
+
+  // If fewer than 6 universal winners found, also verify top partial matches clearly marked as partial
+  if (chosenToVerify.length < 6) {
+    const allPartialSorted = activeModes
+      .flatMap((m) => partialByMode[m])
+      .sort((a, b) => b.score - a.score);
+    for (const entry of allPartialSorted) {
+      if (chosenToVerify.length >= 10) break;
+      tryPickCross(entry);
+    }
+  }
+
+  // Stage 3: Exact trade-by-trade verification across EVERY market
+  const verifiedCandidates: UnifiedCrossMarketCandidate[] = [];
+  for (let i = 0; i < chosenToVerify.length; i++) {
+    if (shouldCancel?.()) {
+      return {
+        cancelled: true,
+        strategy,
+        durationMs: 0,
+        totalMarkets: contexts.length,
+        marketNames,
+        combosTested,
+        universalRawPassed,
+        universalVerifiedCount: verifiedCandidates.filter((c) => c.allMarketsSafe && c.allMarketsProfitable).length,
+        partialMatchesCount: verifiedCandidates.filter((c) => !(c.allMarketsSafe && c.allMarketsProfitable)).length,
+        modeSummaries: makeEmptyModeSummaries(),
+        results: [],
+      };
+    }
+
+    const cand = chosenToVerify[i];
+    onProgress?.({
+      mode: 'multi_unified',
+      phase: 'verify',
+      label: `Stage 3/3 · Verifying setting #${i + 1}/${chosenToVerify.length} across ${contexts.length} markets`,
+      currentCombo: formatConfigSummary(cand.cfg),
+      marketIndex: 0,
+      totalMarkets: contexts.length,
+      testedCount: combosTested,
+      totalCount: combosTested,
+      percent: 84 + Math.round(((i + 1) / Math.max(1, chosenToVerify.length)) * 15),
+      passedCount: verifiedCandidates.filter((c) => c.allMarketsSafe && c.allMarketsProfitable).length,
+      bestMetricLabel:
+        bestUniversalCombined !== null ? `Universal Best +$${bestUniversalCombined.toFixed(2)}` : undefined,
+    });
+
+    const perMarket: UnifiedPerMarketResult[] = [];
+    let cancelledMidVerify = false;
+
+    for (const ctx of contexts) {
+      const exact = await runFullBacktestAnalysisAsync({
+        pack: ctx.pack,
+        config: cand.cfg,
+        payoutRatioResolver: ctx.resolver,
+        shouldCancel,
+      });
+      if (exact.cancelled) {
+        cancelledMidVerify = true;
+        break;
+      }
+
+      const st = exact.state;
+      const { maxDrawdown, maxDailyDrawdown } = computeExactLedgerDrawdown(st);
+      const totalT = st.wins + st.losses;
+      const winRate = totalT > 0 ? (st.wins / totalT) * 100 : 0;
+      const profitable = totalT > 0 && st.netPnl > 0;
+      const breachedSl = st.status === 'stopped_sl' || st.balance <= 0;
+      const breachedConsec =
+        limitMode === 'consecutive' &&
+        constraints.maxMartingaleAllowed > 0 &&
+        st.maxConsecutiveLosses > constraints.maxMartingaleAllowed;
+      const breachedStake =
+        limitMode === 'stake' &&
+        constraints.maxStakeAllowed > 0 &&
+        st.maxStake > constraints.maxStakeAllowed;
+      const breachedDailyDd = dailyDdLimit > 0 && maxDailyDrawdown >= dailyDdLimit;
+      const breachedRange = hasProfitRange && !isWithinProfitRange(st.netPnl);
+      const passedAllRules =
+        profitable && !breachedSl && !breachedConsec && !breachedStake && !breachedDailyDd && !breachedRange;
+
+      perMarket.push({
+        symbol: ctx.pack.symbol,
+        marketName: ctx.pack.marketName || ctx.pack.symbol,
+        tickCount: ctx.pack.tickCount,
+        startEpoch: ctx.pack.startEpoch,
+        endEpoch: ctx.pack.endEpoch,
+        netPnl: st.netPnl,
+        finalBalance: st.balance,
+        wins: st.wins,
+        losses: st.losses,
+        virtualWins: st.virtualWins,
+        virtualLosses: st.virtualLosses,
+        winRate,
+        maxStake: st.maxStake,
+        maxConsecutiveLosses: st.maxConsecutiveLosses,
+        maxConsecutiveLossAmount: st.maxConsecutiveLossAmount,
+        resetCount: st.resetCount || 0,
+        maxDrawdown,
+        maxDailyDrawdown,
+        status: st.status,
+        profitable,
+        passedAllRules,
+        verifiedState: st,
+      });
+    }
+
+    if (cancelledMidVerify) {
+      return {
+        cancelled: true,
+        strategy,
+        durationMs: 0,
+        totalMarkets: contexts.length,
+        marketNames,
+        combosTested,
+        universalRawPassed,
+        universalVerifiedCount: verifiedCandidates.filter((c) => c.allMarketsSafe && c.allMarketsProfitable).length,
+        partialMatchesCount: verifiedCandidates.filter((c) => !(c.allMarketsSafe && c.allMarketsProfitable)).length,
+        modeSummaries: makeEmptyModeSummaries(),
+        results: [],
+      };
+    }
+
+    const profitableMarketsCount = perMarket.filter((m) => m.profitable).length;
+    const safeMarketsCount = perMarket.filter((m) => m.passedAllRules).length;
+    const allMarketsProfitable = profitableMarketsCount === contexts.length;
+    const allMarketsSafe = safeMarketsCount === contexts.length;
+    const combinedNetPnl = round2(perMarket.reduce((acc, m) => acc + m.netPnl, 0));
+    const minMarketNetPnl = perMarket.reduce((acc, m) => Math.min(acc, m.netPnl), Infinity);
+    const maxMarketNetPnl = perMarket.reduce((acc, m) => Math.max(acc, m.netPnl), -Infinity);
+    const totalWins = perMarket.reduce((acc, m) => acc + m.wins, 0);
+    const totalLosses = perMarket.reduce((acc, m) => acc + m.losses, 0);
+    const avgWinRate = totalWins + totalLosses > 0 ? (totalWins / (totalWins + totalLosses)) * 100 : 0;
+    const worstMaxStake = perMarket.reduce((acc, m) => Math.max(acc, m.maxStake), 0);
+    const worstConsecutiveLosses = perMarket.reduce((acc, m) => Math.max(acc, m.maxConsecutiveLosses), 0);
+    const worstDrawdown = perMarket.reduce((acc, m) => Math.max(acc, m.maxDrawdown), 0);
+    const worstDailyDrawdown = perMarket.reduce((acc, m) => Math.max(acc, m.maxDailyDrawdown), 0);
+    const totalResets = perMarket.reduce((acc, m) => acc + m.resetCount, 0);
+
+    const exactScore =
+      (allMarketsSafe && allMarketsProfitable ? 1_000_000 : 0) +
+      safeMarketsCount * 10_000 +
+      profitableMarketsCount * 2_000 +
+      combinedNetPnl * 3 +
+      (Number.isFinite(minMarketNetPnl) ? minMarketNetPnl : 0) * 5 -
+      worstDrawdown * 1.2 -
+      worstConsecutiveLosses * 10;
+
+    verifiedCandidates.push({
+      rank: 0,
+      recoveryMode: cand.cfg.recoveryMode,
+      isModeBest: false,
+      config: cand.cfg,
+      summary: formatConfigSummary(cand.cfg),
+      totalMarkets: contexts.length,
+      profitableMarketsCount,
+      safeMarketsCount,
+      allMarketsProfitable,
+      allMarketsSafe,
+      combinedNetPnl,
+      minMarketNetPnl: Number.isFinite(minMarketNetPnl) ? minMarketNetPnl : 0,
+      maxMarketNetPnl: Number.isFinite(maxMarketNetPnl) ? maxMarketNetPnl : 0,
+      totalWins,
+      totalLosses,
+      avgWinRate,
+      worstMaxStake,
+      worstConsecutiveLosses,
+      worstDrawdown,
+      worstDailyDrawdown,
+      totalResets,
+      score: exactScore,
+      perMarket,
+    });
+  }
+
+  verifiedCandidates.sort((a, b) => {
+    const aFull = a.allMarketsSafe && a.allMarketsProfitable;
+    const bFull = b.allMarketsSafe && b.allMarketsProfitable;
+    if (aFull !== bFull) return aFull ? -1 : 1;
+    if (a.allMarketsProfitable !== b.allMarketsProfitable) return a.allMarketsProfitable ? -1 : 1;
+    if (b.safeMarketsCount !== a.safeMarketsCount) return b.safeMarketsCount - a.safeMarketsCount;
+    if (b.profitableMarketsCount !== a.profitableMarketsCount) return b.profitableMarketsCount - a.profitableMarketsCount;
+    return b.score - a.score;
+  });
+
+  const modeBestSeen = new Set<BacktestRecoveryMode>();
+  verifiedCandidates.forEach((c, idx) => {
+    c.rank = idx + 1;
+    if (!modeBestSeen.has(c.recoveryMode)) {
+      modeBestSeen.add(c.recoveryMode);
+      c.isModeBest = true;
+    }
+  });
+
+  const universalVerifiedCount = verifiedCandidates.filter(
+    (c) => c.allMarketsSafe && c.allMarketsProfitable
+  ).length;
+  const partialMatchesCount = verifiedCandidates.length - universalVerifiedCount;
+
+  const modeSummaries = activeModes.map((m) => {
+    const best = verifiedCandidates.find((c) => c.recoveryMode === m) ?? null;
+    return {
+      mode: m,
+      label: recoveryModeLabel(m),
+      tested: modeStats[m].tested,
+      universalPassed: modeStats[m].universalPassed,
+      bestCombinedPnl: best ? best.combinedNetPnl : null,
+      bestMinMarketPnl: best ? best.minMarketNetPnl : null,
+      bestAllProfitable: best ? best.allMarketsProfitable : false,
+    };
+  });
+
+  const endedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  return {
+    cancelled: false,
+    strategy,
+    durationMs: Math.round(endedAt - startedAt),
+    totalMarkets: contexts.length,
+    marketNames,
+    combosTested,
+    universalRawPassed,
+    universalVerifiedCount,
+    partialMatchesCount,
+    modeSummaries,
+    results: verifiedCandidates,
+  };
+}
+

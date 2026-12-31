@@ -645,7 +645,7 @@ export function MultiMarketScannerDialog({
                 </span>
               </DialogTitle>
               <DialogDescription className="text-xs text-muted-foreground mt-0.5">
-                Batch-download Deriv options markets one by one, then run your current strategy across every saved market.
+                Batch-download Deriv options markets in parallel, then run your current strategy across every saved market.
               </DialogDescription>
             </div>
 
@@ -817,20 +817,30 @@ export function MultiMarketScannerDialog({
                 </div>
               </div>
 
-              {isBatchDownloading && batchDownloadCursor && (
-                <div className="rounded-lg border border-primary/25 bg-primary/5 p-2.5 space-y-1.5">
-                  <div className="flex items-center justify-between text-xs font-code tabular-nums">
-                    <span className="flex items-center gap-2 text-primary font-semibold">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                      Downloading {batchDownloadCursor.index + 1}/{batchDownloadCursor.total}: {batchDownloadCursor.symbol}
-                    </span>
-                    <span className="text-muted-foreground">
-                      {backtestSyncProgress.percent}% ({backtestSyncProgress.ticksCollected.toLocaleString()} ticks)
-                    </span>
+              {isBatchDownloading && batchDownloadCursor && (() => {
+                const statusValues = Object.values(downloadStatuses);
+                const finishedCount = statusValues.filter((s) => s.status === 'done' || s.status === 'error').length;
+                const activeCount = statusValues.filter((s) => s.status === 'downloading').length;
+                return (
+                  <div className="rounded-lg border border-primary/25 bg-primary/5 p-2.5 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-xs font-code tabular-nums">
+                      <span className="flex items-center gap-2 text-primary font-semibold truncate">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                        Fast Parallel Sync · {finishedCount}/{batchDownloadCursor.total} done{activeCount > 0 ? ` (${activeCount} active)` : ''}
+                      </span>
+                      <span className="text-muted-foreground shrink-0">
+                        {backtestSyncProgress.percent}% · {backtestSyncProgress.ticksCollected.toLocaleString()} ticks
+                      </span>
+                    </div>
+                    <Progress value={backtestSyncProgress.percent} className="h-1.5" />
+                    {backtestSyncProgress.statusMessage && (
+                      <p className="text-[11px] font-code tabular-nums text-muted-foreground truncate">
+                        {backtestSyncProgress.statusMessage}
+                      </p>
+                    )}
                   </div>
-                  <Progress value={backtestSyncProgress.percent} className="h-1.5" />
-                </div>
-              )}
+                );
+              })()}
             </div>
 
             {/* Grouped Market Checklist */}
