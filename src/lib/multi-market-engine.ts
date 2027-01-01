@@ -27,6 +27,8 @@ export interface MultiMarketSlotConfig {
   config: BacktestConfig;
   sourceLabel?: string;
   addedAt: number;
+  /** Persistent user intent: true while the market is started/playing across refreshes */
+  autoPlay?: boolean;
 }
 
 export interface MultiMarketSlotSnapshot {
@@ -178,6 +180,45 @@ export interface MultiMarketBacktestSummary {
 }
 
 const SLOTS_STORAGE_KEY = 'dedge_multi_market_slots_v1';
+const RUNTIME_STORAGE_KEY = 'dedge_multi_market_runtime_v1';
+const AUTOPLAY_STORAGE_KEY = 'dedge_multi_market_autoplay_v1';
+const TRADES_STORAGE_KEY = 'dedge_multi_market_trades_v1';
+const DESK_OPEN_STORAGE_KEY = 'dedge_multi_market_desk_open_v1';
+
+export interface PersistedMultiMarketSlotRuntime {
+  slotId: string;
+  status: MultiMarketSlotStatus;
+  statusMessage: string | null;
+  cumWins: number;
+  cumLosses: number;
+  cumNetPnl: number;
+  lastTradeResult: { type: string; profit: number; won: boolean; isVirtual: boolean; timestamp: number } | null;
+  state: {
+    balance: number;
+    netPnl: number;
+    wins: number;
+    losses: number;
+    virtualWins: number;
+    virtualLosses: number;
+    maxStake: number;
+    currentLossStreak: number;
+    currentStreakLossAmount: number;
+    maxConsecutiveLosses: number;
+    maxConsecutiveLossAmount: number;
+    resetCount: number;
+    martingaleLevel: number;
+    isHunterActive: boolean;
+    hunterStrikeCount: number;
+    lastHunterTrade: { type: 'even' | 'odd' | 'over' | 'under' | 'match'; barrier?: number } | null;
+    lastHunterMatchTargets?: number[];
+    isVirtualShifted: boolean;
+    consecutiveRealLosses: number;
+    consecutiveVirtualLosses: number;
+    isHuntingInReal: boolean;
+    ratioRecoveryState: BacktestRunnerState['ratioRecoveryState'];
+    stopReason: string | null;
+  };
+}
 
 function round2(val: number): number {
   return Math.round((val + Number.EPSILON) * 100) / 100;
@@ -256,6 +297,104 @@ export function saveMultiMarketSlots(slots: MultiMarketSlotConfig[]): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(SLOTS_STORAGE_KEY, JSON.stringify(slots));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadSavedMultiMarketRuntimeMap(): Record<string, PersistedMultiMarketSlotRuntime> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(RUNTIME_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as Record<string, PersistedMultiMarketSlotRuntime>;
+  } catch {
+    return {};
+  }
+}
+
+export function saveMultiMarketRuntimeMap(
+  map: Record<string, PersistedMultiMarketSlotRuntime>
+): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(RUNTIME_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadSavedAutoPlayIds(): Set<string> {
+  if (typeof window === 'undefined') return new Set();
+  try {
+    const raw = window.localStorage.getItem(AUTOPLAY_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((id): id is string => typeof id === 'string'));
+  } catch {
+    return new Set();
+  }
+}
+
+export function saveAutoPlayIds(ids: string[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(AUTOPLAY_STORAGE_KEY, JSON.stringify(ids));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadSavedMultiMarketTrades(): MultiMarketCombinedTrade[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(TRADES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (t): t is MultiMarketCombinedTrade =>
+        t && typeof t === 'object' && typeof t.id === 'string' && typeof t.symbol === 'string'
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function saveMultiMarketTrades(trades: MultiMarketCombinedTrade[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(TRADES_STORAGE_KEY, JSON.stringify(trades));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function clearSavedMultiMarketTrades(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(TRADES_STORAGE_KEY);
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadSavedMultiMarketDeskOpen(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(DESK_OPEN_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function saveMultiMarketDeskOpen(open: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(DESK_OPEN_STORAGE_KEY, open ? '1' : '0');
   } catch {
     // Ignore storage quota errors
   }

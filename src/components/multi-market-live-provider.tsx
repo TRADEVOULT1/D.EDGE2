@@ -23,11 +23,21 @@ import {
   type MultiMarketSlotConfig,
   type MultiMarketSlotSnapshot,
   type MultiMarketSlotStatus,
+  type PersistedMultiMarketSlotRuntime,
   type PortfolioStatsSummary,
+  clearSavedMultiMarketTrades,
   computePortfolioStats,
   createSlotId,
+  loadSavedAutoPlayIds,
+  loadSavedMultiMarketDeskOpen,
+  loadSavedMultiMarketRuntimeMap,
   loadSavedMultiMarketSlots,
+  loadSavedMultiMarketTrades,
+  saveAutoPlayIds,
+  saveMultiMarketDeskOpen,
+  saveMultiMarketRuntimeMap,
   saveMultiMarketSlots,
+  saveMultiMarketTrades,
 } from '@/lib/multi-market-engine';
 import { getContractYieldKey, getRatioRecoveryNextStake } from '@/lib/ratio-recovery';
 import { TARGET_NET_YIELDS, getDigit } from '@/lib/simulation-engine';
@@ -161,6 +171,8 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
   const endpointIdxRef = useRef(0);
   const lastWsMessageAtRef = useRef(0);
   const mountedRef = useRef(false);
+  const hasHydratedRef = useRef(false);
+  const combinedTradesRef = useRef<MultiMarketCombinedTrade[]>([]);
 
   const authRef = useRef(authState);
   authRef.current = authState;
@@ -290,10 +302,13 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
     initialState.cursor = pack.tickCount;
     const rt: SlotRuntime = {
       slot: cfg,
-      status: 'idle',
-      statusMessage: null,
+      status: cfg.autoPlay ? (pack.tickCount >= 20 ? 'running' : 'warming') : 'idle',
+      statusMessage:
+        cfg.autoPlay && pack.tickCount < 20
+          ? `Warming ticks (${pack.tickCount}/20)...`
+          : null,
       pack,
-      state: initialState,
+      state: cfg.autoPlay ? { ...initialState, status: 'running' } : initialState,
       inFlight: false,
       lastQuote: pack.quotes.length > 0 ? pack.quotes[pack.quotes.length - 1] : null,
       lastDigit:
@@ -314,15 +329,180 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
     return rt;
   }, []);
 
-  // Load saved slots on mount (always paused/idle for real-money safety)
+  const persistRuntimes = useCallback(() => {
+    if (!hasHydratedRef.current) return;
+    const map: Record<string, PersistedMultiMarketSlotRuntime> = {};
+    const autoPlayIds: string[] = [];
+    const slotList: MultiMarketSlotConfig[] = [];
+    runtimesRef.current.forEach((rt, id) => {
+      const isPlaying =
+        Boolean(rt.slot.autoPlay) || rt.status === 'running' || rt.status === 'warming';
+      if (isPlaying) {
+        autoPlayIds.push(id);
+        if (!rt.slot.autoPlay) {
+          rt.slot = { ...rt.slot, autoPlay: true };
+        }
+      }
+      slotList.push(rt.slot);
+      const st = rt.state;
+      map[id] = {
+        slotId: id,
+        status: isPlaying ? (rt.status === 'warming' ? 'warming' : 'running') : rt.status,
+        statusMessage: rt.statusMessage,
+        cumWins: rt.cumWins,
+        cumLosses: rt.cumLosses,
+        cumNetPnl: rt.cumNetPnl,
+        lastTradeResult: rt.lastTradeResult ?? null,
+        state: {
+          balance: st.balance,
+          netPnl: st.netPnl,
+          wins: st.wins,
+          losses: st.losses,
+          virtualWins: st.virtualWins,
+          virtualLosses: st.virtualLosses,
+          maxStake: st.maxStake,
+          currentLossStreak: st.currentLossStreak,
+          currentStreakLossAmount: st.currentStreakLossAmount,
+          maxConsecutiveLosses: st.maxConsecutiveLosses,
+          maxConsecutiveLossAmount: st.maxConsecutiveLossAmount,
+          resetCount: st.resetCount,
+          martingaleLevel: st.martingaleLevel,
+          isHunterActive: st.isHunterActive,
+          hunterStrikeCount: st.hunterStrikeCount,
+          lastHunterTrade: st.lastHunterTrade,
+          ...(st.lastHunterMatchTargets ? { lastHunterMatchTargets: st.lastHunterMatchTargets } : {}),
+          isVirtualShifted: st.isVirtualShifted,
+          consecutiveRealLosses: st.consecutiveRealLosses,
+          consecutiveVirtualLosses: st.consecutiveVirtualLosses,
+          isHuntingInReal: st.isHuntingInReal,
+          ratioRecoveryState: st.ratioRecoveryState,
+          stopReason: st.stopReason,
+        },
+      };
+    });
+    saveAutoPlayIds(autoPlayIds);
+    saveMultiMarketSlots(slotList);
+    saveMultiMarketRuntimeMap(map);
+  }, []);
+
+  // Load saved slots, runtime states (auto-resuming active markets), desk open state, and combined trade history on mount
   useEffect(() => {
+    const savedTrades = loadSavedMultiMarketTrades();
+    if (savedTrades.length > 0) {
+      combinedTradesRef.current = savedTrades;
+      setCombinedTrades(savedTrades);
+    }
+
+    const savedDeskOpen = loadSavedMultiMarketDeskOpen();
+    if (savedDeskOpen) {
+      setIsDeskOpen(true);
+    }
+
     const saved = loadSavedMultiMarketSlots();
+    const savedRuntimes = loadSavedMultiMarketRuntimeMap();
+    const savedAutoPlayIds = loadSavedAutoPlayIds();
     if (saved.length > 0) {
-      saved.forEach((s) => ensureSlotRuntime(s));
-      setSlotConfigs(saved);
+      saved.forEach((s) => {
+        const savedRt = savedRuntimes[s.id];
+        const shouldResume =
+          Boolean(s.autoPlay) ||
+          savedAutoPlayIds.has(s.id) ||
+          savedRt?.status === 'running' ||
+          savedRt?.status === 'warming';
+        const rt = ensureSlotRuntime(shouldResume ? { ...s, autoPlay: true } : s);
+        if (savedRt) {
+          rt.cumWins = Number(savedRt.cumWins) || 0;
+          rt.cumLosses = Number(savedRt.cumLosses) || 0;
+          rt.cumNetPnl = Number(savedRt.cumNetPnl) || 0;
+          rt.lastTradeResult = savedRt.lastTradeResult ?? null;
+          if (savedRt.state && typeof savedRt.state === 'object') {
+            rt.state = {
+              ...rt.state,
+              balance: Number.isFinite(savedRt.state.balance) ? savedRt.state.balance : rt.state.balance,
+              netPnl: Number(savedRt.state.netPnl) || 0,
+              wins: Number(savedRt.state.wins) || 0,
+              losses: Number(savedRt.state.losses) || 0,
+              virtualWins: Number(savedRt.state.virtualWins) || 0,
+              virtualLosses: Number(savedRt.state.virtualLosses) || 0,
+              maxStake: Number(savedRt.state.maxStake) || 0,
+              currentLossStreak: Number(savedRt.state.currentLossStreak) || 0,
+              currentStreakLossAmount: Number(savedRt.state.currentStreakLossAmount) || 0,
+              maxConsecutiveLosses: Number(savedRt.state.maxConsecutiveLosses) || 0,
+              maxConsecutiveLossAmount: Number(savedRt.state.maxConsecutiveLossAmount) || 0,
+              resetCount: Number(savedRt.state.resetCount) || 0,
+              martingaleLevel: Number(savedRt.state.martingaleLevel) || 0,
+              isHunterActive: Boolean(savedRt.state.isHunterActive),
+              hunterStrikeCount: Number(savedRt.state.hunterStrikeCount) || 0,
+              lastHunterTrade: savedRt.state.lastHunterTrade ?? null,
+              ...(Array.isArray(savedRt.state.lastHunterMatchTargets)
+                ? { lastHunterMatchTargets: savedRt.state.lastHunterMatchTargets }
+                : {}),
+              isVirtualShifted: Boolean(savedRt.state.isVirtualShifted),
+              consecutiveRealLosses: Number(savedRt.state.consecutiveRealLosses) || 0,
+              consecutiveVirtualLosses: Number(savedRt.state.consecutiveVirtualLosses) || 0,
+              isHuntingInReal: Boolean(savedRt.state.isHuntingInReal),
+              ratioRecoveryState: savedRt.state.ratioRecoveryState || rt.state.ratioRecoveryState,
+              stopReason: savedRt.state.stopReason ?? null,
+              openTrade: null,
+              openTrades: [],
+            };
+          }
+        }
+
+        // Immediately resume any market that was playing before the refresh!
+        if (shouldResume) {
+          rt.slot = { ...rt.slot, autoPlay: true };
+          rt.state.status = 'running';
+          rt.status = rt.pack.tickCount >= 20 ? 'running' : 'warming';
+          rt.statusMessage =
+            rt.status === 'warming' ? `Warming ticks (${rt.pack.tickCount}/20)...` : null;
+        } else if (savedRt) {
+          rt.slot = { ...rt.slot, autoPlay: false };
+          rt.status = savedRt.status === 'error' ? 'idle' : savedRt.status || 'idle';
+          rt.statusMessage = savedRt.statusMessage ?? null;
+          if (savedRt.status === 'paused') {
+            rt.state.status = 'paused';
+          }
+        }
+      });
+      setSlotConfigs(Array.from(runtimesRef.current.values()).map((r) => r.slot));
       syncSnapshotsToState();
     }
+
+    hasHydratedRef.current = true;
   }, [ensureSlotRuntime, syncSnapshotsToState]);
+
+  // Persist combined trade history whenever it changes (never wiped on refresh)
+  useEffect(() => {
+    combinedTradesRef.current = combinedTrades;
+    if (!hasHydratedRef.current) return;
+    if (combinedTrades.length > 0) {
+      saveMultiMarketTrades(combinedTrades);
+    }
+  }, [combinedTrades]);
+
+  // Persist Multi-Live panel open/collapsed state across refreshes
+  useEffect(() => {
+    if (!hasHydratedRef.current) return;
+    saveMultiMarketDeskOpen(isDeskOpen);
+  }, [isDeskOpen]);
+
+  // Flush latest runtime states and trades right before manual or automatic refresh
+  useEffect(() => {
+    const flushNow = () => {
+      if (!hasHydratedRef.current) return;
+      persistRuntimes();
+      if (combinedTradesRef.current.length > 0) {
+        saveMultiMarketTrades(combinedTradesRef.current);
+      }
+    };
+    window.addEventListener('beforeunload', flushNow);
+    window.addEventListener('pagehide', flushNow);
+    return () => {
+      window.removeEventListener('beforeunload', flushNow);
+      window.removeEventListener('pagehide', flushNow);
+    };
+  }, [persistRuntimes]);
 
   const upsertCombinedTrades = useCallback((items: MultiMarketCombinedTrade[]) => {
     if (items.length === 0) return;
@@ -475,6 +655,7 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
             }
           }
           upsertCombinedTrades(settledItems);
+          persistRuntimes();
         }
 
         // 2. Check terminal TP / SL / Max-Limit rules for THIS slot only
@@ -497,6 +678,7 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
             openTrade: null,
             openTrades: [],
           };
+          rt.slot = { ...rt.slot, autoPlay: false };
           rt.status = nextState.status;
           rt.statusMessage = nextState.stopReason || `Stopped (${nextState.status})`;
           toastRef.current({
@@ -504,6 +686,7 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
             description: rt.statusMessage,
             variant: nextState.status === 'stopped_tp' ? 'default' : 'destructive',
           });
+          persistRuntimes();
           return;
         }
 
@@ -557,14 +740,14 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
         const account = auth.accounts[auth.activeAccountIndex];
         const token = getSessionTokenSafe(auth.token);
         if (!account || !token) {
-          // Revert open trade cleanly and pause this slot
+          // Transient auth warm-up (e.g., right after page refresh): keep slot RUNNING so it trades as soon as auth restores!
           rt.state = {
             ...nextState,
             openTrade: null,
             openTrades: [],
           };
-          rt.status = 'error';
-          rt.statusMessage = 'Not logged in to a Deriv account.';
+          rt.status = 'running';
+          rt.statusMessage = 'Waiting for account...';
           return;
         }
 
@@ -1193,6 +1376,7 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
           config: { ...item.config },
           sourceLabel: item.sourceLabel,
           addedAt: Date.now(),
+          autoPlay: Boolean(item.autoStart),
         };
         nextBySymbol.set(item.symbol, slotCfg);
 
@@ -1208,6 +1392,9 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
             ? 'running'
             : 'warming'
           : 'idle';
+        if (rt.status === 'running' || rt.status === 'warming') {
+          rt.state.status = 'running';
+        }
         if (rt.status === 'warming') {
           rt.statusMessage = `Warming ticks (${rt.pack.tickCount}/20)...`;
         }
@@ -1215,6 +1402,7 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
 
       const nextList = Array.from(nextBySymbol.values());
       persistSlots(nextList);
+      persistRuntimes();
       syncSnapshotsToState();
       openOrEnsureSocket(nextList.map((s) => s.symbol));
 
@@ -1232,7 +1420,7 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
           : undefined,
       });
     },
-    [ensureSlotRuntime, persistSlots, syncSnapshotsToState]
+    [ensureSlotRuntime, persistRuntimes, persistSlots, syncSnapshotsToState]
   );
 
   const updateSlotConfig = useCallback(
@@ -1262,9 +1450,10 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
       runtimesRef.current.delete(slotId);
       const nextList = Array.from(runtimesRef.current.values()).map((r) => r.slot);
       persistSlots(nextList);
+      persistRuntimes();
       syncSnapshotsToState();
     },
-    [persistSlots, syncSnapshotsToState]
+    [persistRuntimes, persistSlots, syncSnapshotsToState]
   );
 
   const startSlot = useCallback(
@@ -1283,31 +1472,36 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
       } else {
         rt.state.cursor = rt.pack.tickCount;
       }
+      rt.slot = { ...rt.slot, autoPlay: true };
       rt.state.status = 'running';
       rt.status = rt.pack.tickCount >= 20 ? 'running' : 'warming';
       rt.statusMessage = rt.status === 'warming' ? `Warming ticks (${rt.pack.tickCount}/20)...` : null;
+      persistRuntimes();
       syncSnapshotsToState();
       openOrEnsureSocket();
     },
-    [openOrEnsureSocket, syncSnapshotsToState]
+    [openOrEnsureSocket, persistRuntimes, syncSnapshotsToState]
   );
 
   const pauseSlot = useCallback(
     (slotId: string) => {
       const rt = runtimesRef.current.get(slotId);
       if (!rt) return;
+      rt.slot = { ...rt.slot, autoPlay: false };
       rt.status = 'paused';
       rt.state.status = 'paused';
       rt.statusMessage = null;
+      persistRuntimes();
       syncSnapshotsToState();
     },
-    [syncSnapshotsToState]
+    [persistRuntimes, syncSnapshotsToState]
   );
 
   const resetSlot = useCallback(
     (slotId: string) => {
       const rt = runtimesRef.current.get(slotId);
       if (!rt) return;
+      rt.slot = { ...rt.slot, autoPlay: false };
       const fresh = createInitialBacktestState(rt.slot.config.initialBalance || 100);
       fresh.cursor = rt.pack.tickCount;
       rt.state = fresh;
@@ -1315,9 +1509,10 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
       rt.status = 'idle';
       rt.statusMessage = null;
       rt.lastTradeResult = null;
+      persistRuntimes();
       syncSnapshotsToState();
     },
-    [syncSnapshotsToState]
+    [persistRuntimes, syncSnapshotsToState]
   );
 
   const startAllSlots = useCallback(() => {
@@ -1334,27 +1529,32 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
       } else {
         rt.state.cursor = rt.pack.tickCount;
       }
+      rt.slot = { ...rt.slot, autoPlay: true };
       rt.state.status = 'running';
       rt.status = rt.pack.tickCount >= 20 ? 'running' : 'warming';
       rt.statusMessage = rt.status === 'warming' ? `Warming ticks (${rt.pack.tickCount}/20)...` : null;
     });
+    persistRuntimes();
     syncSnapshotsToState();
     openOrEnsureSocket();
-  }, [openOrEnsureSocket, syncSnapshotsToState]);
+  }, [openOrEnsureSocket, persistRuntimes, syncSnapshotsToState]);
 
   const pauseAllSlots = useCallback(() => {
     runtimesRef.current.forEach((rt) => {
+      rt.slot = { ...rt.slot, autoPlay: false };
       if (rt.status === 'running' || rt.status === 'warming') {
         rt.status = 'paused';
         rt.state.status = 'paused';
         rt.statusMessage = null;
       }
     });
+    persistRuntimes();
     syncSnapshotsToState();
-  }, [syncSnapshotsToState]);
+  }, [persistRuntimes, syncSnapshotsToState]);
 
   const resetAllSlots = useCallback(() => {
     runtimesRef.current.forEach((rt) => {
+      rt.slot = { ...rt.slot, autoPlay: false };
       const fresh = createInitialBacktestState(rt.slot.config.initialBalance || 100);
       fresh.cursor = rt.pack.tickCount;
       rt.state = fresh;
@@ -1363,17 +1563,22 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
       rt.statusMessage = null;
       rt.lastTradeResult = null;
     });
+    persistRuntimes();
     syncSnapshotsToState();
-  }, [syncSnapshotsToState]);
+  }, [persistRuntimes, syncSnapshotsToState]);
 
   const clearAllSlots = useCallback(() => {
     runtimesRef.current.clear();
     persistSlots([]);
+    saveAutoPlayIds([]);
+    persistRuntimes();
     syncSnapshotsToState();
-  }, [persistSlots, syncSnapshotsToState]);
+  }, [persistRuntimes, persistSlots, syncSnapshotsToState]);
 
   const clearCombinedTrades = useCallback(() => {
+    combinedTradesRef.current = [];
     setCombinedTrades([]);
+    clearSavedMultiMarketTrades();
     // Reset stake/recovery/stats cleanly across all slots when clearing combined trade history
     runtimesRef.current.forEach((rt) => {
       const fresh = createInitialBacktestState(rt.slot.config.initialBalance || 100);
@@ -1389,8 +1594,9 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
         rt.status = 'idle';
       }
     });
+    persistRuntimes();
     syncSnapshotsToState();
-  }, [syncSnapshotsToState]);
+  }, [persistRuntimes, syncSnapshotsToState]);
 
   const portfolioStats = useMemo(
     () => computePortfolioStats(combinedTrades, 'ALL'),
