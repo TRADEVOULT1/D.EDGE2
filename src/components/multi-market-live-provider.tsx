@@ -23,8 +23,10 @@ import {
   type MultiMarketSlotConfig,
   type MultiMarketSlotSnapshot,
   type MultiMarketSlotStatus,
+  type MultiMarketTradeTimer,
   type PersistedMultiMarketSlotRuntime,
   type PortfolioStatsSummary,
+  clearSavedMultiMarketTimer,
   clearSavedMultiMarketTrades,
   computePortfolioStats,
   createSlotId,
@@ -32,11 +34,13 @@ import {
   loadSavedMultiMarketDeskOpen,
   loadSavedMultiMarketRuntimeMap,
   loadSavedMultiMarketSlots,
+  loadSavedMultiMarketTimer,
   loadSavedMultiMarketTrades,
   saveAutoPlayIds,
   saveMultiMarketDeskOpen,
   saveMultiMarketRuntimeMap,
   saveMultiMarketSlots,
+  saveMultiMarketTimer,
   saveMultiMarketTrades,
 } from '@/lib/multi-market-engine';
 import { getContractYieldKey, getRatioRecoveryNextStake } from '@/lib/ratio-recovery';
@@ -86,6 +90,7 @@ interface MultiMarketLiveContextValue {
   combinedTrades: MultiMarketCombinedTrade[];
   portfolioStats: PortfolioStatsSummary;
   runningCount: number;
+  multiTradeTimer: MultiMarketTradeTimer;
   isWsConnected: boolean;
   isDeskOpen: boolean;
   setIsDeskOpen: (open: boolean) => void;
@@ -157,6 +162,10 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
   const [combinedTrades, setCombinedTrades] = useState<MultiMarketCombinedTrade[]>([]);
   const [isFallbackWsConnected, setIsFallbackWsConnected] = useState(false);
   const [isDeskOpen, setIsDeskOpen] = useState(false);
+  const [multiTradeTimer, setMultiTradeTimer] = useState<MultiMarketTradeTimer>({
+    accumulatedMs: 0,
+    startedAt: null,
+  });
 
   const derivConnectedRef = useRef(derivConnected);
   derivConnectedRef.current = derivConnected;
@@ -396,6 +405,11 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
     const savedDeskOpen = loadSavedMultiMarketDeskOpen();
     if (savedDeskOpen) {
       setIsDeskOpen(true);
+    }
+
+    const savedTimer = loadSavedMultiMarketTimer();
+    if (savedTimer.accumulatedMs > 0 || savedTimer.startedAt !== null) {
+      setMultiTradeTimer(savedTimer);
     }
 
     const saved = loadSavedMultiMarketSlots();
@@ -1579,6 +1593,11 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
     combinedTradesRef.current = [];
     setCombinedTrades([]);
     clearSavedMultiMarketTrades();
+    clearSavedMultiMarketTimer();
+    setMultiTradeTimer((prev) => ({
+      accumulatedMs: 0,
+      startedAt: prev.startedAt !== null ? Date.now() : null,
+    }));
     // Reset stake/recovery/stats cleanly across all slots when clearing combined trade history
     runtimesRef.current.forEach((rt) => {
       const fresh = createInitialBacktestState(rt.slot.config.initialBalance || 100);
@@ -1608,6 +1627,28 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
     [slotSnapshots]
   );
 
+  // Sync Multi-Market Trade Timer with active playing markets (persisted across refreshes)
+  useEffect(() => {
+    if (!hasHydratedRef.current) return;
+    const isMultiRunning = runningCount > 0;
+    setMultiTradeTimer((prev) => {
+      if (isMultiRunning) {
+        if (prev.startedAt !== null) return prev;
+        return { ...prev, startedAt: Date.now() };
+      }
+      if (prev.startedAt === null) return prev;
+      return {
+        accumulatedMs: prev.accumulatedMs + Math.max(0, Date.now() - prev.startedAt),
+        startedAt: null,
+      };
+    });
+  }, [runningCount]);
+
+  useEffect(() => {
+    if (!hasHydratedRef.current) return;
+    saveMultiMarketTimer(multiTradeTimer);
+  }, [multiTradeTimer]);
+
   const isWsConnected = derivConnected || isFallbackWsConnected;
 
   const value = useMemo<MultiMarketLiveContextValue>(
@@ -1617,6 +1658,7 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
       combinedTrades,
       portfolioStats,
       runningCount,
+      multiTradeTimer,
       isWsConnected,
       isDeskOpen,
       setIsDeskOpen,
@@ -1639,6 +1681,7 @@ export function MultiMarketLiveProvider({ children }: { children: React.ReactNod
       combinedTrades,
       portfolioStats,
       runningCount,
+      multiTradeTimer,
       isWsConnected,
       isDeskOpen,
       addSlots,

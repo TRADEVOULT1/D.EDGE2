@@ -400,6 +400,55 @@ export function saveMultiMarketDeskOpen(open: boolean): void {
   }
 }
 
+export interface MultiMarketTradeTimer {
+  accumulatedMs: number;
+  startedAt: number | null;
+}
+
+const MULTI_TIMER_STORAGE_KEY = 'dedge_multi_market_timer_v1';
+
+export function loadSavedMultiMarketTimer(): MultiMarketTradeTimer {
+  if (typeof window === 'undefined') return { accumulatedMs: 0, startedAt: null };
+  try {
+    const raw = window.localStorage.getItem(MULTI_TIMER_STORAGE_KEY);
+    if (!raw) return { accumulatedMs: 0, startedAt: null };
+    const parsed = JSON.parse(raw);
+    const accumulatedMs =
+      typeof parsed?.accumulatedMs === 'number' && Number.isFinite(parsed.accumulatedMs) && parsed.accumulatedMs >= 0
+        ? parsed.accumulatedMs
+        : 0;
+    const startedAt =
+      typeof parsed?.startedAt === 'number' && Number.isFinite(parsed.startedAt) && parsed.startedAt > 0
+        ? parsed.startedAt
+        : null;
+    return { accumulatedMs, startedAt };
+  } catch {
+    return { accumulatedMs: 0, startedAt: null };
+  }
+}
+
+export function saveMultiMarketTimer(timer: MultiMarketTradeTimer): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (timer.accumulatedMs === 0 && timer.startedAt === null) {
+      window.localStorage.removeItem(MULTI_TIMER_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(MULTI_TIMER_STORAGE_KEY, JSON.stringify(timer));
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function clearSavedMultiMarketTimer(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(MULTI_TIMER_STORAGE_KEY);
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 export function computePortfolioStats(
   trades: ReadonlyArray<MultiMarketCombinedTrade>,
   symbolFilter?: string | null

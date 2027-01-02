@@ -32,29 +32,42 @@ interface TradeHistoryProps {
 
 export function TradeHistory({ className }: TradeHistoryProps) {
   const { history, clearHistory, tradeTimer, isTradingActive, markets } = useDeriv();
-  const { combinedTrades, clearCombinedTrades } = useMultiMarketLive();
+  const { combinedTrades, clearCombinedTrades, runningCount, multiTradeTimer } = useMultiMarketLive();
   const [now, setNow] = useState<number>(() => Date.now());
   const [showPnlByMarket, setShowPnlByMarket] = useState(false);
   const [isScanningPnl, setIsScanningPnl] = useState(false);
   const [scanTick, setScanTick] = useState(0);
 
+  const isAnyTradingActive = isTradingActive || runningCount > 0;
+  const isAnyTimerRunning = tradeTimer.startedAt !== null || multiTradeTimer.startedAt !== null;
+
   useEffect(() => {
-    if (tradeTimer.startedAt === null) return;
+    if (!isAnyTimerRunning) return;
     setNow(Date.now());
     const interval = setInterval(() => {
       setNow(Date.now());
     }, 500);
     return () => clearInterval(interval);
-  }, [tradeTimer.startedAt]);
+  }, [isAnyTimerRunning]);
 
-  const elapsedMs = tradeTimer.accumulatedMs + (tradeTimer.startedAt !== null ? Math.max(0, now - tradeTimer.startedAt) : 0);
+  const singleElapsedMs =
+    tradeTimer.accumulatedMs + (tradeTimer.startedAt !== null ? Math.max(0, now - tradeTimer.startedAt) : 0);
+  const multiElapsedMs =
+    multiTradeTimer.accumulatedMs +
+    (multiTradeTimer.startedAt !== null ? Math.max(0, now - multiTradeTimer.startedAt) : 0);
+  const elapsedMs = Math.max(singleElapsedMs, multiElapsedMs);
 
   const formatDuration = (ms: number) => {
     const totalSeconds = Math.max(0, Math.floor(ms / 1000));
-    const hours = Math.floor(totalSeconds / 3600);
+    const days = Math.floor(totalSeconds / 86400);
+    const hours = Math.floor((totalSeconds % 86400) / 3600);
     const minutes = Math.floor((totalSeconds % 3600) / 60);
     const seconds = totalSeconds % 60;
-    return [hours, minutes, seconds].map((n) => String(n).padStart(2, '0')).join(':');
+    const hms = [hours, minutes, seconds].map((n) => String(n).padStart(2, '0')).join(':');
+    if (days > 0) {
+      return `${days} ${days === 1 ? 'day' : 'days'} ${hms}`;
+    }
+    return hms;
   };
 
   // Merge single-market Audit Stream with Multi-Market live trades into one unified chronological history
@@ -147,7 +160,7 @@ export function TradeHistory({ className }: TradeHistoryProps) {
 
   const handleClearAll = () => {
     clearHistory();
-    if (combinedTrades.length > 0) {
+    if (combinedTrades.length > 0 || multiElapsedMs > 0) {
       clearCombinedTrades();
     }
     setShowPnlByMarket(false);
@@ -369,18 +382,18 @@ export function TradeHistory({ className }: TradeHistoryProps) {
 
       <div className="px-3 py-1.5 border-b border-white/5 flex items-center justify-between bg-white/[0.03]">
         <div className="flex items-center gap-1.5">
-          <Timer className={cn("w-3 h-3", isTradingActive ? "text-green-400" : "text-muted-foreground")} />
+          <Timer className={cn("w-3 h-3", isAnyTradingActive ? "text-green-400" : "text-muted-foreground")} />
           <span className="text-[7px] font-black uppercase tracking-wider text-muted-foreground">
             Trade Timer
           </span>
-          {isTradingActive && (
+          {isAnyTradingActive && (
             <span className="w-1.5 h-1.5 rounded-full bg-green-400 animate-pulse" />
           )}
         </div>
         <span
           className={cn(
             "text-[11px] font-code font-black tabular-nums tracking-wider",
-            isTradingActive ? "text-green-400" : elapsedMs > 0 ? "text-foreground" : "text-muted-foreground"
+            isAnyTradingActive ? "text-green-400" : elapsedMs > 0 ? "text-foreground" : "text-muted-foreground"
           )}
         >
           {formatDuration(elapsedMs)}
